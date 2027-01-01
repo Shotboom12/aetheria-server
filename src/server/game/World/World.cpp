@@ -54,6 +54,7 @@
 #include "GridNotifiersImpl.h"
 #include "GroupMgr.h"
 #include "GuildMgr.h"
+#include "Incarnations.h"
 #include "InstanceSaveMgr.h"
 #include "IPLocation.h"
 #include "ItemEnchantmentMgr.h"
@@ -539,6 +540,9 @@ void World::SetInitialWorldSettings()
 
     LOG_INFO("server.loading", "Loading Creature Custom IDs Config...");
     sObjectMgr->LoadCreatureCustomIDs();
+
+    LOG_INFO("server.loading", "Loading Esteria Incarnations...");
+    Incarnations::LoadFromDB();
 
     LOG_INFO("server.loading", "Loading Creature Templates...");
     sObjectMgr->LoadCreatureTemplates();

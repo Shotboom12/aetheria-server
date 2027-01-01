@@ -88,9 +88,15 @@ Map::Map(uint32 id, uint32 InstanceId, uint8 SpawnMode, Map* _parent) :
 // Hook called after map is created AND after added to map list
 void Map::OnCreateMap()
 {
-    // Instances load all grids by default (both base map and child maps)
-    if (GetInstanceId())
+    // Ordinary instances keep their historical eager grid loading. A scripted
+    // private copy of a world map loads grids lazily around its members; eager
+    // loading an entire continent would be wasteful and is not required for
+    // DB creature/gameobject fidelity.
+    if (GetInstanceId() &&
+        !(IsScriptedPrivateInstance() && !IsDungeon()))
+    {
         LoadAllGrids();
+    }
 
     sScriptMgr->OnCreateMap(this);
 }
@@ -257,6 +263,12 @@ void Map::LoadGridsInRange(Position const& center, float radius)
 
 bool Map::AddPlayerToMap(Player* player)
 {
+    if (IsScriptedPrivateInstance() &&
+        !IsScriptedPrivateMember(player->GetGUID()))
+    {
+        return false;
+    }
+
     CellCoord cellCoord = Acore::ComputeCellCoord(player->GetPositionX(), player->GetPositionY());
     if (!cellCoord.IsCoordValid())
     {
@@ -264,6 +276,10 @@ bool Map::AddPlayerToMap(Player* player)
             player->GetGUID().ToString(), player->GetPositionX(), player->GetPositionY(), cellCoord.x_coord, cellCoord.y_coord);
         return false;
     }
+
+    // a scripted private map keeps its initial unload timer until a player was really added (a rejected entry must not pin it)
+    if (IsScriptedPrivateInstance())
+        m_unloadTimer = 0;
 
     Cell cell(cellCoord);
     LoadGridsInRange(*player, MAX_VISIBILITY_DISTANCE);
@@ -737,8 +753,148 @@ void Map::RemovePlayerFromMap(Player* player, bool remove)
     }
 }
 
+void Map::SeamlessTransfer(std::vector<Player*> const& players, std::vector<Creature*> const& creatures, float dx,
+    float dy)
+{
+    std::vector<WorldObject*> travellers(players.begin(), players.end());
+    travellers.insert(travellers.end(), creatures.begin(), creatures.end());
+    std::unordered_set<WorldObject const*> const moving(travellers.begin(), travellers.end());
+    std::unordered_set<WorldObject*> pendingValues; // had unsent field changes on the old map
+
+    // Leave the old map: everyone staying behind loses sight of the travellers and the travelling players lose
+    // sight of everyone staying behind; the travellers keep seeing each other (no destroy, no re-create).
+    for (WorldObject* obj : travellers)
+    {
+        Map* from = obj->GetMap();
+        ObjectVisibilityContainer& visibility = obj->GetObjectVisibilityContainer();
+        VisiblePlayersMap& seenBy = visibility.GetVisiblePlayersMap();
+
+        for (auto itr = seenBy.begin(); itr != seenBy.end();)
+        {
+            if (moving.contains(itr->second))
+            {
+                ++itr;
+                continue;
+            }
+
+            obj->DestroyForPlayer(itr->second);
+            itr = visibility.UnlinkVisibilityFromWorldObject(itr->second, itr);
+        }
+
+        if (Player* player = obj->ToPlayer())
+        {
+            UpdateData data;
+            VisibleWorldObjectsMap* sees = visibility.GetVisibleWorldObjectsMap();
+
+            for (auto itr = sees->begin(); itr != sees->end();)
+            {
+                if (moving.contains(itr->second))
+                {
+                    ++itr;
+                    continue;
+                }
+
+                data.AddOutOfRangeGUID(itr->first);
+                itr = visibility.UnlinkVisibilityFromPlayer(itr->second, itr);
+            }
+
+            if (data.HasData())
+            {
+                WorldPacket packet;
+                data.BuildPacket(packet);
+                player->SendDirectMessage(&packet);
+            }
+        }
+
+        Unit* unit = obj->ToUnit();
+        unit->GetThreatMgr().RemoveMeFromThreatLists();
+        unit->CombatStop();
+        obj->SeamlessLeaveMap();
+
+        if (from->_updateObjects.erase(obj))
+            pendingValues.insert(obj);
+
+        if (Player* player = obj->ToPlayer())
+        {
+            from->UpdatePlayerZoneStats(player->GetZoneId(), MAP_INVALID_ZONE);
+            player->RemoveFromGrid();
+            from->UpdateIteratorBack(player);
+            player->GetMapRef().unlink();
+            sScriptMgr->OnPlayerLeaveMap(from, player);
+        }
+        else if (Creature* creature = obj->ToCreature())
+        {
+            creature->RemoveFromGrid();
+            from->RemoveObjectFromMapUpdateList(creature);
+            creature->SetUpdateState(UpdatableMapObject::UpdateState::NotUpdating); // a pending add is not reset
+            creature->_moveState = MAP_OBJECT_CELL_MOVE_NONE; // the old map's move list skips it (FindMap differs)
+            from->GetObjectsStore().Remove<Creature>(creature->GetGUID());
+        }
+
+        obj->SeamlessSetMap(this);
+    }
+
+    // Join this map at the same coordinates, shifted when the two maps are in different frames (sea <-> sea).
+    for (WorldObject* obj : travellers)
+    {
+        if (dx != 0.0f || dy != 0.0f)
+        {
+            Unit* unit = obj->ToUnit();
+
+            // A spline in progress would put the unit back on its old-frame path.
+            if (!unit->movespline->Finalized())
+                unit->DisableSpline();
+
+            obj->Relocate(obj->GetPositionX() + dx, obj->GetPositionY() + dy);
+            unit->m_movementInfo.pos.Relocate(obj->GetPositionX(), obj->GetPositionY(), obj->GetPositionZ(),
+                obj->GetOrientation());
+        }
+
+        Cell cell(obj->GetPositionX(), obj->GetPositionY());
+
+        if (Player* player = obj->ToPlayer())
+        {
+            LoadGridsInRange(*player, MAX_VISIBILITY_DISTANCE);
+            AddToGrid(player, cell);
+            player->GetMapRef().link(this, player);
+        }
+        else if (Creature* creature = obj->ToCreature())
+        {
+            EnsureGridLoaded(cell);
+            AddToGrid(creature, cell);
+            // shortcut: guardian/critter GUIDs come from the old map's generator and could collide here; give
+            // travelling summons global GUIDs if that ever shows.
+            GetObjectsStore().Insert<Creature>(creature->GetGUID(), creature);
+            AddObjectToPendingUpdateList(creature);
+        }
+
+        obj->SeamlessJoinedMap();
+
+        if (pendingValues.contains(obj))
+            _updateObjects.insert(obj);
+    }
+
+    for (Player* player : players)
+    {
+        uint32 newZone, newArea;
+        player->GetZoneAndAreaId(newZone, newArea);
+        player->UpdateZone(newZone, newArea);
+        sScriptMgr->OnPlayerEnterMap(this, player);
+    }
+
+    for (WorldObject* obj : travellers)
+        obj->UpdateObjectVisibility(false);
+}
+
 void Map::AfterPlayerUnlinkFromMap()
 {
+    if (IsScriptedPrivateInstance() &&
+        !m_unloadTimer &&
+        !HavePlayers())
+    {
+        m_unloadTimer =
+            _scriptedPrivateUnloadDelay;
+    }
 }
 
 template<class T>
@@ -2005,8 +2161,32 @@ void InstanceMap::InitVisibilityDistance()
 /*
     Do map specific checks to see if the player can enter
 */
+bool Map::IsScriptedPrivateInstance() const
+{
+    return GetInstanceId() != 0 &&
+        !_scriptedPrivateOwner.IsEmpty();
+}
+
+Map::EnterState Map::CannotEnter(
+    Player* player,
+    bool /*loginCheck*/)
+{
+    if (IsScriptedPrivateInstance() &&
+        (!player ||
+         !IsScriptedPrivateMember(
+             player->GetGUID())))
+    {
+        return CANNOT_ENTER_INSTANCE_BIND_MISMATCH;
+    }
+
+    return CAN_ENTER;
+}
+
 Map::EnterState InstanceMap::CannotEnter(Player* player, bool loginCheck)
 {
+    if (IsScriptedPrivateInstance())
+        return Map::CannotEnter(player, loginCheck);
+
     if (!loginCheck && player->GetMapRef().getTarget() == this)
     {
         LOG_ERROR("maps", "InstanceMap::CanEnter - player {} ({}) already in map {}, {}, {}!",
@@ -2029,7 +2209,8 @@ Map::EnterState InstanceMap::CannotEnter(Player* player, bool loginCheck)
     }
 
     // cannot enter while an encounter is in progress on raids
-    bool checkProgress = (IsRaid() || GetId() == 668 /*HoR*/);
+    // Custom: not on login, so a player who disconnected mid-fight logs back in where they were instead of at homebind
+    bool checkProgress = !loginCheck && (IsRaid() || GetId() == 668 /*HoR*/);
     if (checkProgress && GetInstanceScript() && GetInstanceScript()->IsEncounterInProgress())
     {
         player->SendTransferAborted(GetId(), TRANSFER_ABORT_ZONE_IN_COMBAT);
@@ -2080,7 +2261,10 @@ bool InstanceMap::AddPlayerToMap(Player* player)
     if (m_resetAfterUnload) // this instance has been reset, it's not meant to be used anymore
         return false;
 
-    if (IsDungeon())
+    if (IsScriptedPrivateInstance() && !IsScriptedPrivateMember(player->GetGUID()))
+        return false;
+
+    if (IsDungeon() && !IsScriptedPrivateInstance())
     {
         Group* group = player->GetGroup();
 
@@ -2178,7 +2362,8 @@ void InstanceMap::RemovePlayerFromMap(Player* player, bool remove)
 void InstanceMap::AfterPlayerUnlinkFromMap()
 {
     if (!m_unloadTimer && !HavePlayers())
-        m_unloadTimer = m_unloadWhenEmpty ? MIN_UNLOAD_DELAY : std::max(sWorld->getIntConfig(CONFIG_INSTANCE_UNLOAD_DELAY), (uint32)MIN_UNLOAD_DELAY);
+        m_unloadTimer = IsScriptedPrivateInstance() ? _scriptedPrivateUnloadDelay
+            : (m_unloadWhenEmpty ? MIN_UNLOAD_DELAY : std::max(sWorld->getIntConfig(CONFIG_INSTANCE_UNLOAD_DELAY), (uint32)MIN_UNLOAD_DELAY));
     Map::AfterPlayerUnlinkFromMap();
 }
 
@@ -2279,7 +2464,7 @@ std::string const& InstanceMap::GetScriptName() const
 
 void InstanceMap::PermBindAllPlayers()
 {
-    if (!IsDungeon())
+    if (!IsDungeon() || IsScriptedPrivateInstance())
         return;
 
     InstanceSave* save = sInstanceSaveMgr->GetInstanceSave(GetInstanceId());
@@ -2495,6 +2680,11 @@ void Map::SaveCreatureRespawnTime(ObjectGuid::LowType spawnId, time_t& respawnTi
     _creatureRespawnTimes[spawnId] = respawnTime;
     _respawnQueue.insert({respawnTime, SPAWN_TYPE_CREATURE, spawnId});
 
+    // Ephemeral private maps keep respawn state in memory only. Persisting a
+    // private-world kill would leak temporary state into the character DB.
+    if (IsScriptedPrivateInstance())
+        return;
+
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_REP_CREATURE_RESPAWN);
     stmt->SetData(0, spawnId);
     stmt->SetData(1, uint32(respawnTime));
@@ -2511,6 +2701,9 @@ void Map::RemoveCreatureRespawnTime(ObjectGuid::LowType spawnId)
         _respawnQueue.erase({itr->second, SPAWN_TYPE_CREATURE, spawnId});
         _creatureRespawnTimes.erase(itr);
     }
+
+    if (IsScriptedPrivateInstance())
+        return;
 
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CREATURE_RESPAWN);
     stmt->SetData(0, spawnId);
@@ -2547,6 +2740,9 @@ void Map::SaveGORespawnTime(ObjectGuid::LowType spawnId, time_t& respawnTime)
     _goRespawnTimes[spawnId] = respawnTime;
     _respawnQueue.insert({respawnTime, SPAWN_TYPE_GAMEOBJECT, spawnId});
 
+    if (IsScriptedPrivateInstance())
+        return;
+
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_REP_GO_RESPAWN);
     stmt->SetData(0, spawnId);
     stmt->SetData(1, uint32(respawnTime));
@@ -2563,6 +2759,9 @@ void Map::RemoveGORespawnTime(ObjectGuid::LowType spawnId)
         _respawnQueue.erase({itr->second, SPAWN_TYPE_GAMEOBJECT, spawnId});
         _goRespawnTimes.erase(itr);
     }
+
+    if (IsScriptedPrivateInstance())
+        return;
 
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_GO_RESPAWN);
     stmt->SetData(0, spawnId);
@@ -2648,6 +2847,12 @@ bool Map::IsSpawnGroupActive(uint32 groupId) const
 
 bool Map::SpawnGroupSpawn(uint32 groupId, bool ignoreRespawn /*= false*/, bool force /*= false*/)
 {
+    if (IsScriptedPrivateInstance() &&
+        !LoadsScriptedPrivateDatabaseSpawns())
+    {
+        return false;
+    }
+
     SpawnGroupTemplateData const* groupData = sObjectMgr->GetSpawnGroupData(groupId);
     if (!groupData || (groupData->flags & SPAWNGROUP_FLAG_SYSTEM))
     {
@@ -2966,6 +3171,9 @@ void Map::ProcessGameObjectRespawn(ObjectGuid::LowType spawnId)
 
 void Map::UpdateEncounterState(EncounterCreditType type, uint32 creditEntry, Unit* source)
 {
+    if (IsScriptedPrivateInstance())
+        return; // The owning controller journals its own clears; no ordinary dungeon credit/save.
+
     Difficulty difficulty_fixed = (IsSharedDifficultyMap(GetId()) ? Difficulty(GetDifficulty() % 2) : GetDifficulty());
     DungeonEncounterList const* encounters;
     // 631 : ICC - 724 : Ruby Sanctum --- For heroic difficulties, for some reason, we don't have an encounter list, so we get the encounter list from normal diff. We shouldn't change difficulty_fixed variable.

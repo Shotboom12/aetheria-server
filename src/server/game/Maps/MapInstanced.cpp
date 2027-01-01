@@ -24,6 +24,8 @@
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "ScriptMgr.h"
+#include <utility>
+#include <vector>
 
 MapInstanced::MapInstanced(uint32 id) : Map(id, 0, DUNGEON_DIFFICULTY_NORMAL)
 {
@@ -47,14 +49,25 @@ void MapInstanced::Update(const uint32 t, const uint32 s_diff, bool /*thread*/)
     // take care of loaded GridMaps (when unused, unload it!)
     Map::Update(t, s_diff, false);
 
-    // update the instanced maps
-    InstancedMaps::iterator i = m_InstancedMaps.begin();
+    // Aetheria (2026-11-19, Sol review): m_InstancedMaps is an unordered_map. With no map workers a child update can reach CreateInstance
+    // (a portal to another instance of this same dungeon map) and insert while we iterate, so walk a snapshot of (key, pointer) and
+    // re-validate each entry before use. A child created during this snapshot pass misses this regular Update; DelayedUpdate takes a fresh snapshot.
+    // This handles same-thread re-entrancy only; it is not a lifetime pin or thread safety.
+    std::vector<std::pair<InstancedMaps::key_type, Map*>> snapshot;
+    snapshot.reserve(m_InstancedMaps.size());
+    for (auto const& instancePair : m_InstancedMaps)
+        snapshot.emplace_back(instancePair.first, instancePair.second);
 
-    while (i != m_InstancedMaps.end())
+    for (auto const& entry : snapshot)
     {
-        if (i->second->CanUnload(t))
+        InstancedMaps::iterator i = m_InstancedMaps.find(entry.first);
+        if (i == m_InstancedMaps.end() || i->second != entry.second)
+            continue;
+
+        Map* instanceMap = i->second;
+        if (instanceMap->CanUnload(t))
         {
-            if (!DestroyInstance(i))                             // iterator incremented
+            if (!DestroyInstance(i))                             // 'i' is not used afterwards
             {
                 //m_unloadTimer
             }
@@ -63,18 +76,28 @@ void MapInstanced::Update(const uint32 t, const uint32 s_diff, bool /*thread*/)
         {
             // update only here, because it may schedule some bad things before delete
             if (sMapMgr->GetMapUpdater()->activated())
-                sMapMgr->GetMapUpdater()->schedule_update(*i->second, t, s_diff);
+                sMapMgr->GetMapUpdater()->schedule_update(*instanceMap, t, s_diff);
             else
-                i->second->Update(t, s_diff);
-            ++i;
+                instanceMap->Update(t, s_diff);
         }
     }
 }
 
 void MapInstanced::DelayedUpdate(const uint32 diff)
 {
-    for (InstancedMaps::iterator i = m_InstancedMaps.begin(); i != m_InstancedMaps.end(); ++i)
+    // snapshot + re-validation, see MapInstanced::Update (DelayedUpdate can reach CreateInstance as well)
+    std::vector<std::pair<InstancedMaps::key_type, Map*>> snapshot;
+    snapshot.reserve(m_InstancedMaps.size());
+    for (auto const& instancePair : m_InstancedMaps)
+        snapshot.emplace_back(instancePair.first, instancePair.second);
+
+    for (auto const& entry : snapshot)
+    {
+        auto i = m_InstancedMaps.find(entry.first);
+        if (i == m_InstancedMaps.end() || i->second != entry.second)
+            continue;
         i->second->DelayedUpdate(diff);
+    }
 
     Map::DelayedUpdate(diff); // this may be removed
 }
@@ -114,6 +137,34 @@ Map* MapInstanced::CreateInstanceForPlayer(const uint32 mapId, Player* player)
         return nullptr;
 
     Map* map = nullptr;
+
+    if (player->GetScriptedPrivateMapId() == mapId)
+    {
+        if (!IsNonRaidDungeon() &&
+            !(IsDungeon() &&
+                player->LoadsScriptedPrivateDatabaseSpawns()))
+        {
+            return nullptr;
+        }
+
+        uint32 id = player->GetScriptedPrivateInstanceId();
+        if (id)
+        {
+            Map* existing = FindInstanceMap(id);
+            return existing &&
+                existing->IsScriptedPrivateInstance() &&
+                existing->GetScriptedPrivateOwner() ==
+                    player->GetScriptedPrivateOwner() &&
+                existing->IsScriptedPrivateMember(
+                    player->GetGUID())
+                ? existing
+                : nullptr;
+        }
+
+        id = sMapMgr->GenerateInstanceId();
+        player->SetScriptedPrivateInstanceId(id);
+        return CreateInstance(id, nullptr, player->GetDifficulty(IsRaid()), player);
+    }
 
     if (IsBattlegroundOrArena())
     {
@@ -168,7 +219,15 @@ Map* MapInstanced::CreateInstanceForPlayer(const uint32 mapId, Player* player)
                 for (InstancedMaps::iterator i = m_InstancedMaps.begin(); i != m_InstancedMaps.end(); ++i)
                     if (i->first == destInstId)
                     {
-                        DestroyInstance(i);
+                        // Sol review 2026-11-19: honor a failed destruction, never create a second map under the same id
+                        if (!DestroyInstance(i))
+                            return nullptr;
+                        if (FindInstanceMap(destInstId))
+                            return nullptr;
+                        // the instance save may have been released together with the old map: re-fetch before using it
+                        pSave = sInstanceSaveMgr->GetInstanceSave(destInstId);
+                        if (!pSave)
+                            return nullptr;
                         map = CreateInstance(destInstId, pSave, realdiff, player);
                         break;
                     }
@@ -211,11 +270,19 @@ InstanceMap* MapInstanced::CreateInstance(uint32 InstanceId, InstanceSave* save,
     LOG_DEBUG("maps", "MapInstanced::CreateInstance: {} map instance {} for {} created with difficulty {}", save ? "" : "new ", InstanceId, GetId(), difficulty ? "heroic" : "normal");
 
     InstanceMap* map = new InstanceMap(GetId(), InstanceId, difficulty, this);
+    bool const privateInstance = player && player->GetScriptedPrivateMapId() == GetId()
+        && player->GetScriptedPrivateInstanceId() == InstanceId;
+    if (privateInstance)
+        map->SetScriptedPrivateOwner(player->GetScriptedPrivateOwner(), player->GetScriptedPrivateMembers(),
+            player->LoadsScriptedPrivateDatabaseSpawns());
     ASSERT(map->IsDungeon());
     m_InstancedMaps[InstanceId] = map;
 
-    map->LoadRespawnTimes();
-    map->LoadCorpseData();
+    if (!privateInstance)
+    {
+        map->LoadRespawnTimes();
+        map->LoadCorpseData();
+    }
 
     if (save)
         map->CreateInstanceScript(true, save->GetInstanceData(), save->GetCompletedEncounterMask());
@@ -268,24 +335,44 @@ BattlegroundMap* MapInstanced::CreateBattleground(uint32 InstanceId, Battlegroun
     return map;
 }
 
-// increments the iterator after erase
+// 'itr' is set to end() (not incremented) and must not be used by the caller afterwards; a false result means this call did not destroy the instance
 bool MapInstanced::DestroyInstance(InstancedMaps::iterator& itr)
 {
-    itr->second->RemoveAllPlayers();
+    // Aetheria (2026-11-19, Sol review): RemoveAllPlayers, OnDestroyInstance and UnloadAll can re-enter and insert into
+    // m_InstancedMaps (rehash), so 'itr' is not trusted after any of them: remember key and pointer, re-find, and unregister the map
+    // before UnloadAll/delete. 'itr' must not be used by the caller afterwards (it is set to end()).
+    InstancedMaps::key_type const instanceId = itr->first;
+    Map* map = itr->second;
 
-    if (itr->second->HavePlayers())
+    map->RemoveAllPlayers();
+
+    auto current = m_InstancedMaps.find(instanceId);
+    if (current == m_InstancedMaps.end() || current->second != map)
     {
-        ++itr;
+        itr = m_InstancedMaps.end();
         return false;
     }
 
-    sScriptMgr->OnDestroyInstance(this, itr->second);
+    if (map->HavePlayers())
+    {
+        itr = m_InstancedMaps.end();
+        return false;
+    }
 
-    itr->second->UnloadAll();
+    sScriptMgr->OnDestroyInstance(this, map);
 
-    // erase map
-    delete itr->second;
-    m_InstancedMaps.erase(itr++);
+    current = m_InstancedMaps.find(instanceId);
+    if (current == m_InstancedMaps.end() || current->second != map)
+    {
+        itr = m_InstancedMaps.end();
+        return false;
+    }
+
+    m_InstancedMaps.erase(current);
+    itr = m_InstancedMaps.end();
+
+    map->UnloadAll();
+    delete map;
 
     return true;
 }

@@ -326,6 +326,10 @@ public:
             // a quarter is ejected on its own footing - it is who that gets teleported.
             uint32 const areaId = who->GetAreaId();
 
+            // Both halves of the city are open where the factions group together
+            if (sWorld->getBoolConfig(CONFIG_ALLOW_TWO_SIDE_INTERACTION_GROUP))
+                return;
+
             switch (me->GetEntry())
             {
                 case NPC_SILVER_COVENANT_GUARDIAN_MAGE:

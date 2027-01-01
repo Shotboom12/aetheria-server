@@ -17,6 +17,7 @@
  */
 
 #include "Player.h"
+#include "Incarnations.h"
 #include "AddedRaceAppearance.h"
 #include "ElfAppearance.h"
 #include "AccountMgr.h"
@@ -116,6 +117,12 @@
 //  there is probably some underlying problem with imports which should properly addressed
 //  see: https://github.com/azerothcore/azerothcore-wotlk/issues/9766
 #include "GridNotifiersImpl.h"
+
+enum CoATwoHandGripSpells
+{
+    SPELL_BURNING_COMMANDER = 92089,
+    SPELL_VALKYRS_GRIP      = 707072
+};
 
 enum CharacterFlags
 {
@@ -3511,7 +3518,7 @@ void Player::learnSpellWithoutAnnouncement(uint32 spellId, bool temporary /*= tr
     _learnSpell(spellId, temporary, false, false);
 }
 
-void Player::_learnSpell(uint32 spellId, bool temporary, bool learnFromSkill, bool announce)
+void Player::_learnSpell(uint32 spellId, bool temporary, bool /*learnFromSkill*/, bool announce)
 {
     if (!sScriptMgr->OnPlayerCanLearnSpell(this, spellId))
         return;
@@ -3525,9 +3532,9 @@ void Player::_learnSpell(uint32 spellId, bool temporary, bool learnFromSkill, bo
 
     uint8 const specMask = GetLearnSpellSpecMask(spellId);
 
-    // A silent learn must also stop Player::_addSpell from announcing a temporary spell, which it does
-    // unless the spell comes from a skill line; otherwise the client holds the spell twice.
-    bool const added = addSpell(spellId, specMask, true, temporary, learnFromSkill || !announce);
+    // Player::_addSpell announces a temporary spell itself unless told it comes from a skill line. The packet is
+    // sent below, or not at all for a silent learn; otherwise the client is told twice.
+    bool const added = addSpell(spellId, specMask, true, temporary, true);
     if (added)
     {
         sScriptMgr->OnPlayerLearnSpell(this, spellId);
@@ -3682,9 +3689,18 @@ void Player::removeSpell(uint32 spell_id, uint8 removeSpecMask, bool onlyTempora
             if (spellInfo->Effects[i].ApplyAuraName == SPELL_AURA_MOD_INCREASE_MOUNTED_FLIGHT_SPEED && spellInfo->Effects[i].CalcValue() == 310)
                 Has310Flyer(true, spell_id);
 
-    // pussywizard: remove dependent skill
+    auto const stillGiven = [this](SpellEffects effect)
+    {
+        return std::any_of(m_spells.begin(), m_spells.end(), [this, effect](PlayerSpellMap::value_type const& known)
+        {
+            return known.second->State != PLAYERSPELL_REMOVED && known.second->IsInSpec(m_activeSpec) &&
+                sSpellMgr->AssertSpellInfo(known.first)->HasEffect(effect);
+        });
+    };
+
+    // pussywizard: remove dependent skill, unless it is dual wield and another spell still gives that
     SpellLearnSkillNode const* spellLearnSkill = sSpellMgr->GetSpellLearnSkill(spell_id);
-    if (spellLearnSkill)
+    if (spellLearnSkill && (spellLearnSkill->skill != SKILL_DUAL_WIELD || !stillGiven(SPELL_EFFECT_DUAL_WIELD)))
     {
         uint32 prev_spell = sSpellMgr->GetPrevSpellInChain(spell_id);
 
@@ -3742,6 +3758,18 @@ void Player::removeSpell(uint32 spell_id, uint8 removeSpecMask, bool onlyTempora
                 }
             }
         }
+    }
+
+    // These effects only ever switch the ability on, so it stays until logout unless the last spell giving it clears it.
+    // The two CoA spells are named as well: their kits can blank the effect and leave it to HasCoATwoHandGrip.
+    if (spell_id == SPELL_BURNING_COMMANDER || spell_id == SPELL_VALKYRS_GRIP ||
+        spellInfo->HasEffect(SPELL_EFFECT_TITAN_GRIP) || spellInfo->HasEffect(SPELL_EFFECT_DUAL_WIELD))
+    {
+        if (!HasTalent(46917, GetActiveSpec()) && !stillGiven(SPELL_EFFECT_TITAN_GRIP))
+            SetCanTitanGrip(false);
+        if (!stillGiven(SPELL_EFFECT_DUAL_WIELD))
+            SetCanDualWield(false);
+        AutoUnequipOffhandIfNeed();
     }
 
     // pussywizard: remove from spell book (can't be replaced by previous rank, because such spells can't be unlearnt)
@@ -3850,6 +3878,17 @@ void Player::RemoveArenaSpellCooldowns(bool removeActivePetCooldowns)
             // actually clear cooldowns
             pet->m_CreatureSpellCooldowns.clear();
         }
+}
+
+void Player::RemoveActivePetSpellCooldowns()
+{
+    if (Pet* pet = GetPet())
+    {
+        for (auto const& cooldown : pet->m_CreatureSpellCooldowns)
+            SendClearCooldown(cooldown.first, pet);
+
+        pet->m_CreatureSpellCooldowns.clear();
+    }
 }
 
 void Player::RemoveAllSpellCooldown()
@@ -13484,9 +13523,10 @@ void Player::AutoUnequipOffhandIfNeed(bool force /*= false*/)
     // unequip offhand weapon if player main hand weapon is a polearm or staff or fishing pole
     if (Item* mhWeapon = GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND))
         if (ItemTemplate const* mhWeaponProto = mhWeapon->GetTemplate())
-            if (mhWeaponProto->SubClass == ITEM_SUBCLASS_WEAPON_POLEARM ||
+            if (!CanTitanGrip(mhWeaponProto) &&
+                (mhWeaponProto->SubClass == ITEM_SUBCLASS_WEAPON_POLEARM ||
                 mhWeaponProto->SubClass == ITEM_SUBCLASS_WEAPON_STAFF ||
-                mhWeaponProto->SubClass == ITEM_SUBCLASS_WEAPON_FISHING_POLE)
+                mhWeaponProto->SubClass == ITEM_SUBCLASS_WEAPON_FISHING_POLE))
                 force = true;
 
     // need unequip offhand for 2h-weapon without TitanGrip (in any from hands)
@@ -13706,7 +13746,7 @@ uint32 Player::GetResurrectionSpellId()
 // Used in triggers for check "Only to targets that grant experience or honor" req
 bool Player::isHonorOrXPTarget(Unit* victim) const
 {
-    uint8 v_level = victim->GetLevel();
+    uint8 v_level = victim->GetLevelAgainst(this);
     uint8 k_grey  = Acore::XP::GetGrayLevel(GetLevel());
 
     // Victim level less gray level
@@ -14195,6 +14235,23 @@ void Player::SetCanBlock(bool value)
 void Player::SetCanTitanGrip(bool value)
 {
     m_canTitanGrip = value;
+}
+
+bool Player::HasCoATwoHandGrip() const
+{
+    return HasActiveSpell(SPELL_BURNING_COMMANDER) || HasActiveSpell(SPELL_VALKYRS_GRIP);
+}
+
+bool Player::CanTitanGrip(ItemTemplate const* weapon) const
+{
+    bool const coaGrip = HasCoATwoHandGrip();
+    if (!m_canTitanGrip && !coaGrip)
+        return false;
+
+    return !weapon || (weapon->Class == ITEM_CLASS_WEAPON &&
+        weapon->SubClass != ITEM_SUBCLASS_WEAPON_STAFF &&
+        weapon->SubClass != ITEM_SUBCLASS_WEAPON_FISHING_POLE &&
+        (weapon->SubClass != ITEM_SUBCLASS_WEAPON_POLEARM || coaGrip));
 }
 
 bool ItemPosCount::isContainedIn(ItemPosCountVec const& vec) const
@@ -16005,7 +16062,19 @@ void Player::_SaveCharacter(bool create, CharacterDatabaseTransaction trans)
         stmt->SetData(index++, GetByteValue(PLAYER_BYTES_2, 3));
         stmt->SetData(index++, GetPlayerFlags());
 
-        if (!IsBeingTeleported())
+        if (_scriptedPrivateMapId != MAPID_INVALID)
+        {
+            // Private-instance IDs are process-local. Crash recovery always starts outside.
+            stmt->SetData(index++, uint16(_scriptedPrivateReturn.GetMapId()));
+            stmt->SetData(index++, uint32(0));
+            stmt->SetData(index++, uint8(_scriptedPrivateReturnDungeonDifficulty)
+                | uint8(_scriptedPrivateReturnRaidDifficulty) << 4);
+            stmt->SetData(index++, finiteAlways(_scriptedPrivateReturn.GetPositionX()));
+            stmt->SetData(index++, finiteAlways(_scriptedPrivateReturn.GetPositionY()));
+            stmt->SetData(index++, finiteAlways(_scriptedPrivateReturn.GetPositionZ()));
+            stmt->SetData(index++, finiteAlways(_scriptedPrivateReturn.GetOrientation()));
+        }
+        else if (!IsBeingTeleported())
         {
             Difficulty dd = GetDungeonDifficulty(), rd = GetRaidDifficulty();
             if (Map* m = FindMap())
@@ -17745,4 +17814,58 @@ std::string Player::GetDebugInfo() const
 void Player::SendSystemMessage(std::string_view msg, bool escapeCharacters)
 {
     ChatHandler(GetSession()).SendSysMessage(msg, escapeCharacters);
+}
+
+void Player::LoadIncarnations(PreparedQueryResult result)
+{
+    _incarnations.clear();
+    if (!result)
+        return;
+    do
+    {
+        Field* fields = result->Fetch();
+        // A look dropped from the catalogue (or a class change) quietly falls back to the stock body.
+        if (Incarnations::IsLook(fields[0].Get<uint32>(), fields[1].Get<uint32>(), getClass()) && fields[1].Get<uint32>())
+            _incarnations[fields[0].Get<uint32>()] = fields[1].Get<uint32>();
+    } while (result->NextRow());
+}
+
+uint32 Player::GetIncarnation(uint32 category) const
+{
+    auto found = _incarnations.find(category);
+    return found == _incarnations.end() ? 0 : found->second;
+}
+
+// display 0 clears. Applied at once to the form the player is wearing and to demons already summoned.
+bool Player::SetIncarnation(uint32 category, uint32 display)
+{
+    if (!Incarnations::IsLook(category, display, getClass()))
+        return false;
+    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(display ? CHAR_REP_INCARNATION : CHAR_DEL_INCARNATION);
+    stmt->SetData(0, GetGUID().GetCounter());
+    stmt->SetData(1, category);
+    if (display)
+        stmt->SetData(2, display);
+    CharacterDatabase.Execute(stmt);
+    if (display)
+        _incarnations[category] = display;
+    else
+        _incarnations.erase(category);
+
+    if (GetShapeshiftForm() != FORM_NONE && Incarnations::CategoryForForm(GetShapeshiftForm()) == category)
+    {
+        AuraEffectList const& shapeshifts = GetAuraEffectsByType(SPELL_AURA_MOD_SHAPESHIFT);
+        if (uint32 model = GetModelForForm(GetShapeshiftForm(), shapeshifts.empty() ? 0 : shapeshifts.front()->GetId()))
+            SetDisplayId(model);
+    }
+    for (Unit* minion : m_Controlled)
+        if (minion && Incarnations::CategoryForCreature(minion->GetEntry()) == category)
+            minion->SetDisplayId(display ? display : minion->GetNativeDisplayId());
+    return true;
+}
+
+void Player::ApplyIncarnation(Unit* minion) const
+{
+    if (uint32 display = GetIncarnation(Incarnations::CategoryForCreature(minion->GetEntry())))
+        minion->SetDisplayId(display);
 }

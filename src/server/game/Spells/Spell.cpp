@@ -1468,6 +1468,13 @@ void Spell::SelectImplicitCasterDestTargets(SpellEffIndex effIndex, SpellImplici
                 //unitCaster->GetClosePoint(x, y, z, DEFAULT_WORLD_OBJECT_SIZE, dis, angle); this contains extra code that breaks fishing
                 m_caster->GetNearPoint(m_caster, x, y, z, DEFAULT_WORLD_OBJECT_SIZE, dis, m_caster->GetOrientation() + angle);
 
+                // A deck is a transport. Test the bobber at the water surface,
+                // not the seabed chosen by GetNearPoint for a standing angler.
+                uint32 mapId = m_caster->GetMapId();
+                bool const openSea = mapId >= 1461 && mapId <= 1471 && mapId != 1469;
+                if (openSea)
+                    z = m_caster->GetPositionZ();
+
                 float ground = m_caster->GetMapHeight(x, y, z, true);
                 float liquidLevel = VMAP_INVALID_HEIGHT_VALUE;
                 LiquidData const& liquidData = m_caster->GetMap()->GetLiquidData(m_caster->GetPhaseMask(), x, y, z, m_caster->GetCollisionHeight(), {});
@@ -1481,6 +1488,9 @@ void Spell::SelectImplicitCasterDestTargets(SpellEffIndex effIndex, SpellImplici
                     finish(false);
                     return;
                 }
+
+                if (openSea)
+                    z = liquidLevel + 0.1f;
 
                 if (ground + 0.75 > liquidLevel)
                 {
@@ -1906,7 +1916,15 @@ void Spell::SelectImplicitCasterObjectTargets(SpellEffIndex effIndex, SpellImpli
 
 void Spell::SelectImplicitTargetObjectTargets(SpellEffIndex effIndex, SpellImplicitTargetInfo const& targetType)
 {
-    ASSERT((m_targets.GetObjectTarget() || m_targets.GetItemTarget()) && "Spell::SelectImplicitTargetObjectTargets - no explicit object or item target available!");
+    // Aetheria diagnostic guard (2026-11-21): the original ASSERT took the whole server down when a CoA spell reached
+    // here without an explicit target. Log what was cast and return so this effect simply gets no target.
+    if (!m_targets.GetObjectTarget() && !m_targets.GetItemTarget())
+    {
+        LOG_ERROR("spells", "Spell::SelectImplicitTargetObjectTargets: no explicit object or item target. spell={} ({}) caster={} effIndex={} implicitTarget={} targetMask={} triggered={}",
+            m_spellInfo->Id, m_spellInfo->SpellName[0] ? m_spellInfo->SpellName[0] : "", m_caster ? m_caster->GetGUID().ToString() : std::string("none"),
+            uint32(effIndex), uint32(targetType.GetTarget()), m_targets.GetTargetMask(), IsTriggered());
+        return;
+    }
 
     WorldObject* target = m_targets.GetObjectTarget();
 
@@ -8806,7 +8824,8 @@ SpellCastResult Spell::CanOpenLock(uint32 effIndex, uint32 lockId, SkillType& sk
                         if ((m_spellInfo->Effects[effIndex].TargetA.GetTarget() == TARGET_GAMEOBJECT_ITEM_TARGET || m_spellInfo->Effects[effIndex].TargetB.GetTarget() == TARGET_GAMEOBJECT_ITEM_TARGET)
                             && !m_spellInfo->IsAbilityOfSkillType(SKILL_LOCKPICKING))
                         {
-                            skillValue += m_spellInfo->Effects[effIndex].CalcValue();
+                            // the caster's level counts: Melt Lock, Smash Lock and Pick Lock grow by 5 per level
+                            skillValue += m_spellInfo->Effects[effIndex].CalcValue(m_caster);
                         }
 
                         if (skillValue < reqSkillValue)

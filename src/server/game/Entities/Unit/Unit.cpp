@@ -43,6 +43,7 @@
 #include "GameTime.h"
 #include "GridNotifiersImpl.h"
 #include "Group.h"
+#include "Incarnations.h"
 #include "Log.h"
 #include "MapMgr.h"
 #include "MoveSpline.h"
@@ -74,6 +75,7 @@
 #include "UpdateFields.h"
 #include "Util.h"
 #include "Vehicle.h"
+#include "VehicleRules.h"
 #include "World.h"
 #include "WorldPacket.h"
 #include <algorithm>
@@ -987,6 +989,11 @@ void Unit::DealDamageMods(Unit const* victim, uint32& damage, uint32* absorb)
 
 uint32 Unit::DealDamage(Unit* attacker, Unit* victim, uint32 damage, CleanDamage const* cleanDamage, DamageEffectType damagetype, SpellSchoolMask damageSchoolMask, SpellInfo const* spellProto, bool durabilityLoss, bool /*allowGM*/, Spell const* damageSpell /*= nullptr*/)
 {
+    if (victim->IsCreature())
+        if (auto* rules = victim->CustomData.Get<VehicleRules>("VehicleRules"); rules && rules->restrictedDamage &&
+            (!spellProto || rules->allowedHit != spellProto || damagetype != SPELL_DIRECT_DAMAGE))
+            return 0;
+
     damage = sScriptMgr->DealDamage(attacker, victim, damage, damagetype);
     // Xinef: initialize damage done for rage calculations
     // Xinef: its rare to modify damage in hooks, however training dummy's sets damage to 0
@@ -1369,6 +1376,8 @@ void Unit::CastStop(uint32 except_spellid, bool withInstant)
 
 SpellCastResult Unit::CastSpell(SpellCastTargets const& targets, SpellInfo const* spellInfo, CustomSpellValues const* value, TriggerCastFlags triggerFlags, Item* castItem, AuraEffect const* triggeredByAura, ObjectGuid originalCaster)
 {
+    sScriptMgr->ResolveSpellCast(this, spellInfo, triggeredByAura);
+
     if (!spellInfo)
     {
         LOG_ERROR("entities.unit", "CastSpell: unknown spell by caster {}", GetGUID().ToString());
@@ -1920,7 +1929,7 @@ void Unit::CalculateMeleeDamage(Unit* victim, CalcDamageInfo* damageInfo, Weapon
         {
             damageInfo->HitInfo     |= HITINFO_GLANCING;
             damageInfo->TargetState  = VICTIMSTATE_HIT;
-            int32 leveldif = int32(victim->GetLevel()) - int32(GetLevel());
+            int32 leveldif = int32(victim->GetLevelAgainst(this)) - int32(GetLevelAgainst(victim));
             if (leveldif > 3)
                 leveldif = 3;
             float reducePercent = 1 - leveldif * 0.1f;
@@ -2228,6 +2237,12 @@ bool Unit::IsDamageReducedByArmor(SpellSchoolMask schoolMask, SpellInfo const* s
     return true;
 }
 
+uint8 Unit::GetLevelAgainst(Unit const* opponent) const
+{
+    Creature const* creature = ToCreature();
+    return creature && creature->ScalesTo(opponent) ? creature->getLevelForTarget(opponent) : GetLevel();
+}
+
 uint32 Unit::CalcArmorReducedDamage(Unit const* attacker, Unit const* victim, const uint32 damage, SpellInfo const* spellInfo, uint8 attackerLevel, WeaponAttackType /*attackType*/)
 {
     float armor = float(victim->GetArmor());
@@ -2317,7 +2332,10 @@ uint32 Unit::CalcArmorReducedDamage(Unit const* attacker, Unit const* victim, co
     if (armor < 0.0f)
         armor = 0.0f;
 
-    float levelModifier = attacker ? attacker->GetLevel() : attackerLevel;
+    float levelModifier = attacker ? attacker->GetLevelAgainst(victim) : attackerLevel;
+    // A scaling creature keeps the armor of its own level, so that is the level it is weighed at.
+    if (Creature const* creature = victim->ToCreature(); creature && creature->ScalesTo(attacker))
+        levelModifier = creature->GetLevel();
     if (levelModifier > 59)
         levelModifier = levelModifier + (4.5f * (levelModifier - 59));
 
@@ -2350,14 +2368,14 @@ float Unit::GetEffectiveResistChance(Unit const* owner, SpellSchoolMask schoolMa
     }
 
     victimResistance = std::max(victimResistance, 0.0f);
-    uint8 effectiveCasterLevel = owner ? owner->GetLevel() : casterLevel;
+    uint8 effectiveCasterLevel = owner ? owner->GetLevelAgainst(victim) : casterLevel;
 
     if (effectiveCasterLevel && (!spellInfo || !spellInfo->HasAttribute(SPELL_ATTR0_CU_BINARY_SPELL)))
-        victimResistance += std::max(static_cast<float>(victim->GetLevel() - effectiveCasterLevel) * 5.0f, 0.0f);
+        victimResistance += std::max(static_cast<float>(victim->GetLevelAgainst(owner) - effectiveCasterLevel) * 5.0f, 0.0f);
 
     // Per EJ research, the resistance constant is based on the caster's level. It should be equal
     // to 400 for a level 80 caster and 506.5 for a level 83 caster (boss).
-    float level = static_cast<float>(effectiveCasterLevel ? effectiveCasterLevel : victim->GetLevel());
+    float level = static_cast<float>(effectiveCasterLevel ? effectiveCasterLevel : victim->GetLevelAgainst(owner));
     float resistanceConstant = 0.0f;
 
     if (level > 60.0f)
@@ -4271,6 +4289,10 @@ bool Unit::CanCastSpellWhileMoving(SpellInfo const* info) const
     if (!info)
         return false;
 
+    // An active Manastorm Mobility Mixture lets every spell move; all movement gates go through here.
+    if (HasManastormMovementGrace())
+        return true;
+
     if (HasFormLandingGrace())
         return true;
 
@@ -4285,6 +4307,19 @@ bool Unit::CanCastDuringChannel(SpellInfo const* info) const
 void Unit::GrantFormLandingGrace(Milliseconds duration)
 {
     _formLandingGraceEnd = GameTime::GetGameTimeMS() + duration;
+}
+
+bool Unit::HasManastormMovementGrace() const
+{
+    // Only the temporary Mobility Mixture auras grant movement grace.
+    // Learned duration upgrades (1300186-1300192) never grant it by themselves.
+    Map const* map = FindMap();
+    if (!IsPlayer() || !map || !map->IsScriptedPrivateInstance())
+        return false;
+    for (uint32 spell = 1300179; spell <= 1300185; ++spell)
+        if (HasAura(spell))
+            return true;
+    return false;
 }
 
 bool Unit::HasFormLandingGrace() const
@@ -7428,10 +7463,14 @@ bool Unit::Attack(Unit* victim, bool meleeAttack)
             creature->SendAIReaction(AI_REACTION_HOSTILE);
 
             /// @todo: Implement aggro range, detection range and assistance range templates
-            if (!(creature->HasFlagsExtra(CREATURE_FLAG_EXTRA_DONT_CALL_ASSISTANCE)))
-                creature->CallAssistance();
+            // A creature that came to help must not call in turn, or one pull chains through a whole dungeon
+            if (!creature->HasCalledAssistance())
+            {
+                if (!(creature->HasFlagsExtra(CREATURE_FLAG_EXTRA_DONT_CALL_ASSISTANCE)))
+                    creature->CallAssistance();
 
-            creature->SetAssistanceTimer(sWorld->getIntConfig(CONFIG_CREATURE_FAMILY_ASSISTANCE_PERIOD));
+                creature->SetAssistanceTimer(sWorld->getIntConfig(CONFIG_CREATURE_FAMILY_ASSISTANCE_PERIOD));
+            }
 
             SetUInt32Value(UNIT_NPC_EMOTESTATE, EMOTE_ONESHOT_NONE);
         }
@@ -7808,6 +7847,10 @@ void Unit::SetMinion(Minion* minion, bool apply)
         minion->SetOwnerGUID(GetGUID());
 
         m_Controlled.insert(minion);
+
+        // Esteria incarnations: the demon body this player chose (loaded pets set their saved display before this).
+        if (Player* player = ToPlayer())
+            player->ApplyIncarnation(minion);
 
         if (IsPlayer())
         {
@@ -10887,6 +10930,15 @@ bool Unit::_IsValidAttackTarget(Unit const* target, SpellInfo const* bySpell, Wo
     if (this == target)
         return false;
 
+    // Quest-stage creatures hidden from a player by visibility conditions must not fight that player or their pets
+    auto hiddenFrom = [](Unit const* npc, Unit const* other)
+    {
+        Player const* player = npc->IsCreature() ? other->GetCharmerOrOwnerPlayerOrPlayerItself() : nullptr;
+        return player && !player->CanSeeObjectByVisibilityConditions(npc);
+    };
+    if (hiddenFrom(this, target) || hiddenFrom(target, this))
+        return false;
+
     // can't attack unattackable units or GMs
     if (target->HasUnitState(UNIT_STATE_UNATTACKABLE)
             || (target->IsPlayer() && target->ToPlayer()->IsGameMaster()))
@@ -11464,7 +11516,17 @@ void Unit::SetSpeed(UnitMoveType mtype, float rate, bool forced)
 
     if (forced && IsClientControlled())
     {
-        SendSpeedToController(mtype, const_cast<Player*>(GetClientControlling()));
+        Player const* controller = GetClientControlling();
+        SendSpeedToController(mtype, const_cast<Player*>(controller));
+
+        // Observers get a player's own change from its ack. Acks for other movers (vehicles) are dropped.
+        if (controller != this)
+        {
+            WorldPacket data(speedOpcodes[static_cast<size_t>(SpeedOpcodeIndex::NPC)], 12);
+            data << GetPackGUID();
+            data << float(GetSpeed(mtype));
+            SendMessageToSet(&data, controller);
+        }
     }
     else if (forced)
     {
@@ -13166,8 +13228,10 @@ void Unit::SetDisplayId(uint32 modelId, float displayScale /*=1.f*/)
 {
     SetUInt32Value(UNIT_FIELD_DISPLAYID, modelId);
 
-    // Set Gender by modelId
-    if (CreatureModelInfo const* minfo = sObjectMgr->GetCreatureModelInfo(modelId))
+    // Native player sex is persistent; a temporary creature form must not leak its sex on restoration.
+    if (IsPlayer() && modelId && modelId == GetNativeDisplayId())
+        SetByteValue(UNIT_FIELD_BYTES_0, 2, GetByteValue(PLAYER_BYTES_3, 0));
+    else if (CreatureModelInfo const* minfo = sObjectMgr->GetCreatureModelInfo(modelId))
         SetByteValue(UNIT_FIELD_BYTES_0, 2, minfo->gender);
 
     SetObjectScale(displayScale);
@@ -13975,8 +14039,13 @@ bool Unit::HandleAuraRaidProcFromCharge(AuraEffect* triggeredByAura)
     return true;
 }
 
-void Unit::Kill(Unit* killer, Unit* victim, bool durabilityLoss, WeaponAttackType attackType, SpellInfo const* /*spellProto*/, Spell const* /*spell*/ /*= nullptr*/)
+void Unit::Kill(Unit* killer, Unit* victim, bool durabilityLoss, WeaponAttackType attackType, SpellInfo const* spellProto, Spell const* /*spell*/ /*= nullptr*/)
 {
+    if (victim->IsCreature() && killer != victim)
+        if (auto* rules = victim->CustomData.Get<VehicleRules>("VehicleRules"); rules && rules->restrictedDamage &&
+            (!spellProto || rules->allowedHit != spellProto))
+            return;
+
     // Prevent killing unit twice (and giving reward from kill twice)
     if (!victim->GetHealth())
         return;
@@ -15043,6 +15112,10 @@ ObjectGuid Unit::GetTransGUID() const
     if (GetTransport())
         return GetTransport()->GetGUID();
 
+    if (IsPlayer() && HasUnitMovementFlag(MOVEMENTFLAG_ONTRANSPORT) && GetTransSeat() == -1 &&
+        m_movementInfo.transport.guid.IsCreatureOrVehicle())
+        return m_movementInfo.transport.guid;
+
     return ObjectGuid::Empty;
 }
 
@@ -15050,6 +15123,12 @@ TransportBase* Unit::GetDirectTransport() const
 {
     if (Vehicle* veh = GetVehicle())
         return veh;
+
+    if (IsInWorld() && IsPlayer() && GetTransGUID().IsCreatureOrVehicle())
+        if (Creature* hull = GetMap()->GetCreature(GetTransGUID()))
+            if (Vehicle* deck = hull->GetVehicleKit(); deck && deck->HasDeck())
+                return deck;
+
     return GetTransport();
 }
 
@@ -15453,6 +15532,11 @@ uint32 Unit::GetCombatRatingDamageReduction(CombatRating cr, float rate, float c
 
 uint32 Unit::GetModelForForm(ShapeshiftForm form, uint32 spellId)
 {
+    // Esteria incarnations: a body the player chose for this form wins over everything below.
+    if (Player* player = ToPlayer())
+        if (uint32 display = player->GetIncarnation(Incarnations::CategoryForForm(form)))
+            return display;
+
     // Hardcoded cases
     switch (spellId)
     {
@@ -15798,8 +15882,13 @@ void Unit::_ExitVehicle(Position const* exitPosition)
 
     Position pos;
     // If we ask for a specific exit position, use that one. Otherwise allow scripts to modify it
+    Vehicle* deck = vehicle->HasDeck() ? vehicle : vehicleBase->GetVehicle();
+    bool const ontoDeck = !exitPosition && player && player->IsAlive() && player->IsInWorld() &&
+        !player->IsBeingTeleported() && deck && deck->HasDeck() && deck->GetBase()->IsAlive();
     if (exitPosition)
         pos = *exitPosition;
+    else if (ontoDeck)
+        pos = deck->BeginDeckExit(player);
     else
     {
         // Set exit position to vehicle position and use the current orientation
@@ -15844,8 +15933,18 @@ void Unit::_ExitVehicle(Position const* exitPosition)
     if (!vehicleInfo || vehicleInfo->m_ID != 341)
     {
         Movement::MoveSplineInit init(this);
-        init.MoveTo(pos.GetPositionX(), pos.GetPositionY(), pos.GetPositionZ());
-        init.SetFacing(vehicleBase->GetOrientation());
+        if (ontoDeck)
+        {
+            init.MoveTo(pos.GetPositionX(), pos.GetPositionY(), pos.GetPositionZ(), false);
+            init.SetFacing(deck->DeckExitFacing());
+            init.SetVelocity(20.0f);
+        }
+        else
+        {
+            init.MoveTo(pos.GetPositionX(), pos.GetPositionY(), pos.GetPositionZ());
+            init.SetFacing(vehicleBase->GetOrientation());
+        }
+
         init.SetTransportExit();
         init.Launch();
     }
@@ -15925,10 +16024,8 @@ void Unit::BuildMovementPacket(ByteBuffer* data) const
     {
         if (m_vehicle)
             *data << m_vehicle->GetBase()->GetPackGUID();
-        else if (GetTransport())
-            *data << GetTransport()->GetPackGUID();
         else
-            *data << (uint8)0;
+            *data << GetTransGUID().WriteAsPacked();
 
         *data << float (GetTransOffsetX());
         *data << float (GetTransOffsetY());
@@ -17197,44 +17294,10 @@ float Unit::GetCollisionHeight() const
 
     CreatureDisplayInfoEntry const* displayInfo = sCreatureDisplayInfoStore.LookupEntry(nativeDisplayId);
 
-    if (IsPlayer())
-    {
-        FILE* debugFile = fopen("C:\\ACore2\\Server\\WHE-player-debug.txt", "a");
-        if (debugFile)
-        {
-            fprintf(debugFile,
-                "PLAYER: guid=%u race=%u class=%u nativeDisplayId=%u displayId=%u displayInfo=%s modelId=%u\n",
-                GetGUID().GetCounter(),
-                getRace(true),
-                getClass(),
-                nativeDisplayId,
-                GetDisplayId(),
-                displayInfo ? "FOUND" : "MISSING",
-                displayInfo ? displayInfo->ModelId : 0xFFFFFFFFu);
-            fflush(debugFile);
-            fclose(debugFile);
-        }
-    }
-
+    // Aetheria 2026-11-21: the per-call WHE-player-debug.txt file logging that used to be here (it grew to 70 GB) was removed.
     displayInfo = sCreatureDisplayInfoStore.AssertEntry(nativeDisplayId);
 
     CreatureModelDataEntry const* modelData = sCreatureModelDataStore.LookupEntry(displayInfo->ModelId);
-
-    if (IsPlayer())
-    {
-        FILE* debugFile = fopen("C:\\ACore2\\Server\\WHE-player-debug.txt", "a");
-        if (debugFile)
-        {
-            fprintf(debugFile,
-                "MODEL: guid=%u nativeDisplayId=%u modelId=%u modelData=%s\n",
-                GetGUID().GetCounter(),
-                nativeDisplayId,
-                displayInfo->ModelId,
-                modelData ? "FOUND" : "MISSING");
-            fflush(debugFile);
-            fclose(debugFile);
-        }
-    }
 
     if (!modelData)
         modelData = sCreatureModelDataStore.AssertEntry(displayInfo->ModelId);

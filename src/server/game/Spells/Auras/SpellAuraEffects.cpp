@@ -16,6 +16,7 @@
  */
 
 #include "SpellAuraEffects.h"
+#include <atomic>
 #include "AreaDefines.h"
 #include "BattlefieldMgr.h"
 #include "Battleground.h"
@@ -2083,6 +2084,40 @@ void AuraEffect::HandleAuraModShapeshift(AuraApplication const* aurApp, uint8 mo
     uint32 modelid = 0;
     Powers PowerType = POWER_MANA;
     ShapeshiftForm form = ShapeshiftForm(GetMiscValue());
+
+    // At most 64 paired entries per process, limited to the Lich player form.
+    struct LichDisplayTrace
+    {
+        Unit* target;
+        uint32 spell;
+        uint64 sequence;
+        bool apply;
+        bool enabled;
+
+        void Write(char const* phase) const
+        {
+            if (enabled)
+            {
+                auto const* nativeInfo = sObjectMgr->GetCreatureModelInfo(target->GetNativeDisplayId());
+                LOG_INFO("spells.aura.effect",
+                    "LichFormDisplay seq={} phase={} apply={} spell={} player={} gender={} "
+                    "nativeGender={} nativeDisplay={} display={} form={} nativeInfoGender={}",
+                    sequence, phase, apply, spell, target->GetGUID().ToString(), target->getGender(),
+                    target->GetByteValue(PLAYER_BYTES_3, 0), target->GetNativeDisplayId(), target->GetDisplayId(),
+                    uint32(target->GetShapeshiftForm()), nativeInfo ? int32(nativeInfo->gender) : -1);
+            }
+        }
+
+        ~LichDisplayTrace()
+        {
+            Write("after");
+        }
+    };
+    static std::atomic<uint64> lichDisplaySequence{0};
+    bool const traceLich = target->IsPlayer() && uint32(form) == 50;
+    uint64 const traceSequence = traceLich ? lichDisplaySequence.fetch_add(1, std::memory_order_relaxed) : 64;
+    LichDisplayTrace trace{target, GetId(), traceSequence, apply, traceLich && traceSequence < 64};
+    trace.Write("before");
 
     switch (form)
     {

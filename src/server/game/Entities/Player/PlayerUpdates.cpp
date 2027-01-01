@@ -1884,7 +1884,7 @@ void Player::UpdateForQuestWorldObjects()
 void Player::UpdateTitansGrip()
 {
     // 10% damage reduce if 2x2h weapons are used
-    if (!CanTitanGrip())
+    if (HasCoATwoHandGrip() || !CanTitanGrip())
         RemoveAurasDueToSpell(49152);
     else if (Aura* aur = GetAura(49152))
         aur->RecalculateAmountOfEffects();
@@ -2339,19 +2339,8 @@ void Player::ProcessTerrainStatusUpdate()
                 m_MirrorTimerFlags &= ~UNDERWATER_INWATER;
         }
 
-        // Fatigue bar state (if not on flight path or transport)
-        if ((liquidData.Flags & MAP_LIQUID_TYPE_DARK_WATER) && !IsInFlight() && !GetTransport())
-        {
-            // Exclude also uncontrollable vehicles
-            Vehicle*                vehicle     = GetVehicle();
-            VehicleSeatEntry const* vehicleSeat = vehicle ? vehicle->GetSeatForPassenger(this) : nullptr;
-            if (!vehicleSeat || vehicleSeat->CanControl())
-                m_MirrorTimerFlags |= UNDERWATER_INDARKWATER;
-            else
-                m_MirrorTimerFlags &= ~UNDERWATER_INDARKWATER;
-        }
-        else
-            m_MirrorTimerFlags &= ~UNDERWATER_INDARKWATER;
+        // Esteria: fatigue (deep-water) is disabled everywhere so the open sea can be crossed.
+        m_MirrorTimerFlags &= ~UNDERWATER_INDARKWATER;
 
         // Lava state (any contact)
         if (liquidData.Flags & MAP_LIQUID_TYPE_MAGMA)

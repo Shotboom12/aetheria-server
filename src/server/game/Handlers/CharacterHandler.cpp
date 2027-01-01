@@ -239,6 +239,10 @@ bool LoginQueryHolder::Initialize()
     stmt->SetData(0, rawGUID);
     res &= SetPreparedQuery(PLAYER_LOGIN_QUERY_LOAD_FORM_LOOK, stmt);
 
+    stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_INCARNATIONS);
+    stmt->SetData(0, rawGUID);
+    res &= SetPreparedQuery(PLAYER_LOGIN_QUERY_LOAD_INCARNATIONS, stmt);
+
     return res;
 }
 
@@ -604,9 +608,19 @@ void WorldSession::HandleCharCreateOpcode(WorldPacket& recvData)
         appearance[5] = createInfo->OutfitId;
         appearance[6] = createInfo->AppearanceExtra6;
         appearance[7] = createInfo->AppearanceExtra7;
+        // 2026-12-08 (Claude): Demon Hunter elves (17, 21) use the Retail elf model, so the Retail
+        // creator owns their look and sends a validated Retail appearance payload (checked above)
+        // with Retail choice numbers in the five base bytes and no DHC1 tail. Those numbers are not
+        // in the old Demon Hunter packing (Illidari female skin 24 overflowed into "markings").
+        bool const retailOwnedDemonHunterElf = (createInfo->Race == 17 || createInfo->Race == 21)
+            && !createInfo->RetailAppearance.empty() && !remaining && createInfo->Gender <= 1;
+        // The outfit byte would be stored as the packed extension (Player::Create); keep it 0 so the
+        // load check (PlayerStorage, extra == 0) recognises the same Retail-owned row.
+        if (retailOwnedDemonHunterElf)
+            createInfo->OutfitId = 0;
         if (recvData.rpos() != recvData.size()
-            || !ElfAppearance::Validate(createInfo->Race, createInfo->Gender, appearance,
-                createInfo->Class))
+            || (!retailOwnedDemonHunterElf && !ElfAppearance::Validate(createInfo->Race, createInfo->Gender,
+                appearance, createInfo->Class)))
         {
             LOG_INFO("server.character.creation", "Character creation decision: account={}, result={}, stage={}",
                 GetAccountId(), uint32(CHAR_CREATE_FAILED), __LINE__);

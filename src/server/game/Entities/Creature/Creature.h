@@ -135,6 +135,10 @@ public:
 
     uint8 getLevelForTarget(WorldObject const* target) const override; // overwrite Unit::getLevelForTarget for boss level support
 
+    // Such a creature has the level of each player it meets, but at least `level`. 0: it keeps its own.
+    void SetScaleFrom(uint8 level) { _scaleFrom = level; }
+    [[nodiscard]] bool ScalesTo(Unit const* opponent) const { return _scaleFrom && opponent && opponent->GetAffectingPlayer() && !GetAffectingPlayer(); }
+
     [[nodiscard]] bool IsInEvadeMode() const { return HasUnitState(UNIT_STATE_EVADE); }
     [[nodiscard]] bool IsEvadingAttacks() const { return IsInEvadeMode() || CanNotReachTarget(); }
 
@@ -221,7 +225,9 @@ public:
     void setDeathState(DeathState s, bool despawn = false) override;    // override virtual Unit::setDeathState
 
     bool LoadFromDB(ObjectGuid::LowType guid, Map* map, bool allowDuplicate = false) { return LoadCreatureFromDB(guid, map, false, allowDuplicate); }
-    bool LoadCreatureFromDB(ObjectGuid::LowType guid, Map* map, bool addToMap = true, bool allowDuplicate = false);
+    // privateData spawns a scripted-private copy (Manastorm) that never reads or writes the `creature` table.
+    bool LoadCreatureFromDB(ObjectGuid::LowType guid, Map* map, bool addToMap = true, bool allowDuplicate = false,
+        CreatureData const* privateData = nullptr);
     [[nodiscard]] bool IsRespawnCompatibilityMode() const { return _respawnCompatibilityMode; }
     void SaveToDB();
 
@@ -271,6 +277,7 @@ public:
     void CallAssistance(Unit* target = nullptr);
     void SetNoCallForHelp(bool val) { m_alreadyCallForHelp = val; }
     void SetNoCallAssistance(bool val) { m_AlreadyCallAssistance = val; }
+    [[nodiscard]] bool HasCalledAssistance() const { return m_AlreadyCallAssistance; }
     void SetNoSearchAssistance(bool val) { m_AlreadySearchedAssistance = val; }
     bool HasSearchedAssistance() { return m_AlreadySearchedAssistance; }
     bool CanAssistTo(Unit const* u, Unit const* enemy, bool checkfaction = true) const;
@@ -472,6 +479,7 @@ protected:
     ObjectGuid::LowType m_lootRecipientGroup;
 
     bool _respawnCompatibilityMode{true};
+    uint8 _scaleFrom = 0;
 
     /// Timers
     time_t m_corpseRemoveTime;                          // (secs) timer for death or corpse disappearance
@@ -520,6 +528,7 @@ protected:
     CreatureData const* m_creatureData;
     mutable uint32 CachedScriptId = 0;      // GetScriptId() cache
     mutable uint32 CachedScriptIdEntry = 0; // GetEntry() the cache was resolved for (0 = unresolved)
+    std::unique_ptr<CreatureData> m_privateCreatureData;
 
     float m_detectionDistance;
     uint16 m_LootMode;  // bitmask, default LOOT_MODE_DEFAULT, determines what loot will be lootable

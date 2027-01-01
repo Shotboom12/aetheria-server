@@ -1664,6 +1664,10 @@ void Player::SendQuestUpdate(uint32 questId)
     }
 
     UpdateForQuestWorldObjects();
+
+    // Quest-stage NPCs use object visibility conditions (source type 30), which are otherwise only rechecked
+    // when the player moves. Approach from Medviten's WHE quest-visibility-refresh patch.
+    UpdateObjectVisibility(false);
 }
 
 QuestGiverStatus Player::GetQuestDialogStatus(Object* questgiver)

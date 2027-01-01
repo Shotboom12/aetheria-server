@@ -35,6 +35,19 @@
 #include "Transport.h"
 #include "World.h"
 #include "WorldPacket.h"
+#include <utility>
+#include <vector>
+
+namespace
+{
+uint64 MakeScriptedPrivateMapKey(
+    uint32 mapId,
+    uint32 instanceId)
+{
+    return (uint64(mapId) << 32) |
+        uint64(instanceId);
+}
+}
 
 MapMgr::MapMgr()
 {
@@ -111,8 +124,143 @@ Map* MapMgr::FindBaseNonInstanceMap(uint32 mapId) const
     return map;
 }
 
+Map* MapMgr::CreateScriptedPrivateWorldMap(
+    uint32 mapId,
+    Player* player)
+{
+    if (!player ||
+        player->GetScriptedPrivateMapId() !=
+            mapId)
+    {
+        return nullptr;
+    }
+
+    MapEntry const* entry =
+        sMapStore.LookupEntry(mapId);
+
+    if (!entry ||
+        entry->Instanceable() ||
+        entry->IsBattlegroundOrArena() ||
+        player->GetScriptedPrivateMembers().empty())
+    {
+        return nullptr;
+    }
+
+    uint32 instanceId =
+        player->GetScriptedPrivateInstanceId();
+
+    if (instanceId)
+    {
+        Map* existing =
+            FindScriptedPrivateWorldMap(
+                mapId,
+                instanceId);
+
+        if (!existing ||
+            !existing->IsScriptedPrivateInstance() ||
+            existing->GetScriptedPrivateOwner() !=
+                player->GetScriptedPrivateOwner() ||
+            !existing->IsScriptedPrivateMember(
+                player->GetGUID()))
+        {
+            return nullptr;
+        }
+
+        return existing;
+    }
+
+    instanceId =
+        GenerateInstanceId();
+
+    player->SetScriptedPrivateInstanceId(
+        instanceId);
+
+    Map* parent =
+        CreateBaseMap(mapId);
+
+    if (!parent ||
+        parent->Instanceable())
+    {
+        return nullptr;
+    }
+
+    uint64 const key =
+        MakeScriptedPrivateMapKey(
+            mapId,
+            instanceId);
+
+    std::lock_guard<std::mutex> guard(Lock);
+
+    if (_scriptedPrivateWorldMaps.find(key) !=
+        _scriptedPrivateWorldMaps.end())
+    {
+        return nullptr;
+    }
+
+    Map* map =
+        new Map(
+            mapId,
+            instanceId,
+            REGULAR_DIFFICULTY,
+            parent);
+
+    map->SetScriptedPrivateOwner(
+        player->GetScriptedPrivateOwner(),
+        player->GetScriptedPrivateMembers(),
+        player->LoadsScriptedPrivateDatabaseSpawns());
+
+    _scriptedPrivateWorldMaps.emplace(
+        key,
+        map);
+
+    map->OnCreateMap();
+
+    LOG_DEBUG(
+        "maps",
+        "Created scripted-private world map {} instance {} for owner {} with {} member(s), databaseSpawns={}.",
+        mapId,
+        instanceId,
+        player->GetScriptedPrivateOwner().ToString(),
+        player->GetScriptedPrivateMembers().size(),
+        player->LoadsScriptedPrivateDatabaseSpawns());
+
+    return map;
+}
+
+Map* MapMgr::FindScriptedPrivateWorldMap(
+    uint32 mapId,
+    uint32 instanceId) const
+{
+    if (!instanceId)
+        return nullptr;
+
+    auto itr =
+        _scriptedPrivateWorldMaps.find(
+            MakeScriptedPrivateMapKey(
+                mapId,
+                instanceId));
+
+    return itr ==
+        _scriptedPrivateWorldMaps.end()
+        ? nullptr
+        : itr->second;
+}
+
 Map* MapMgr::CreateMap(uint32 id, Player* player)
 {
+    MapEntry const* entry =
+        sMapStore.LookupEntry(id);
+
+    if (entry &&
+        player &&
+        player->GetScriptedPrivateMapId() == id &&
+        !entry->Instanceable())
+    {
+        return CreateScriptedPrivateWorldMap(
+            id,
+            player);
+    }
+
     Map* m = CreateBaseMap(id);
 
     if (m && m->Instanceable())
@@ -123,6 +271,17 @@ Map* MapMgr::CreateMap(uint32 id, Player* player)
 
 Map* MapMgr::FindMap(uint32 mapid, uint32 instanceId) const
 {
+    if (instanceId)
+    {
+        if (Map* privateWorld =
+            FindScriptedPrivateWorldMap(
+                mapid,
+                instanceId))
+        {
+            return privateWorld;
+        }
+    }
+
     Map* map = FindBaseMap(mapid);
     if (!map)
         return nullptr;
@@ -138,6 +297,38 @@ Map::EnterState MapMgr::PlayerCannotEnter(uint32 mapid, Player* player, bool log
     MapEntry const* entry = sMapStore.LookupEntry(mapid);
     if (!entry)
         return Map::CANNOT_ENTER_NO_ENTRY;
+
+    // Scripted-private transfers are an explicit opt-in path and are checked
+    // before ordinary map-type rules. This is what permits a private copy of
+    // an otherwise public world map without changing Map.dbc semantics.
+    if (player->GetScriptedPrivateMapId() == mapid)
+    {
+        if (player->GetScriptedPrivateMembers().empty())
+        {
+            return Map::CANNOT_ENTER_INSTANCE_BIND_MISMATCH;
+        }
+
+        if (uint32 id =
+            player->GetScriptedPrivateInstanceId())
+        {
+            Map* destination =
+                FindMap(
+                    mapid,
+                    id);
+
+            if (!destination ||
+                !destination->IsScriptedPrivateInstance())
+            {
+                return Map::CANNOT_ENTER_UNSPECIFIED_REASON;
+            }
+
+            return destination->CannotEnter(
+                player,
+                loginCheck);
+        }
+
+        return Map::CAN_ENTER;
+    }
 
     if (!entry->IsDungeon())
         return Map::CAN_ENTER;
@@ -266,14 +457,72 @@ void MapMgr::Update(uint32 diff)
         }
     }
 
-    MapMapType::iterator iter = i_maps.begin();
-    for (; iter != i_maps.end(); ++iter)
+    // Aetheria (2026-11-19, Sol review): i_maps is an unordered_map as well. A map update can reach CreateBaseMap (for example a portal to a
+    // base map that is not loaded yet) and insert while we iterate, so walk a snapshot of (key, pointer) and re-validate each entry before
+    // use. A base map created during this tick starts updating on the next tick. Same-thread re-entrancy only: not a pin, not thread safety.
+    std::vector<std::pair<MapMapType::key_type, Map*>> baseSnapshot;
+    baseSnapshot.reserve(i_maps.size());
+    for (auto const& basePair : i_maps)
+        baseSnapshot.emplace_back(basePair.first, basePair.second);
+
+    for (auto const& baseEntry : baseSnapshot)
     {
-        bool full = mapUpdateStep < 3 && ((mapUpdateStep == 0 && !iter->second->IsBattlegroundOrArena() && !iter->second->IsDungeon()) || (mapUpdateStep == 1 && iter->second->IsBattlegroundOrArena()) || (mapUpdateStep == 2 && iter->second->IsDungeon()));
+        auto currentBase = i_maps.find(baseEntry.first);
+        if (currentBase == i_maps.end() || currentBase->second != baseEntry.second)
+            continue;
+        Map* baseMap = currentBase->second;
+        bool full = mapUpdateStep < 3 && ((mapUpdateStep == 0 && !baseMap->IsBattlegroundOrArena() && !baseMap->IsDungeon()) || (mapUpdateStep == 1 && baseMap->IsBattlegroundOrArena()) || (mapUpdateStep == 2 && baseMap->IsDungeon()));
         if (m_updater.activated())
-            m_updater.schedule_update(*iter->second, uint32(full ? i_timer[mapUpdateStep].GetCurrent() : 0), diff);
+            m_updater.schedule_update(*baseMap, uint32(full ? i_timer[mapUpdateStep].GetCurrent() : 0), diff);
         else
-            iter->second->Update(uint32(full ? i_timer[mapUpdateStep].GetCurrent() : 0), diff);
+            baseMap->Update(uint32(full ? i_timer[mapUpdateStep].GetCurrent() : 0), diff);
+    }
+
+    // Aetheria (2026-11-19): a map update can create another private world map (for example a Manastorm stage portal clicked inside a
+    // private stage calls CreateMap). Inserting into the unordered_map while it is being iterated can rehash and invalidate the iterator,
+    // so walk a snapshot of (key, pointer). Every pointer is re-validated against the live registry immediately before use (Sol review
+    // 2026-11-19). A private map created while this snapshot is walked is not in it: it starts its regular Update and DelayedUpdate on the
+    // next tick. This only removes same-thread re-entrancy; it is not a pin and does not make concurrent access (MapUpdate.Threads > 0) safe.
+    std::vector<std::pair<ScriptedPrivateMapType::key_type, Map*>> privateSnapshot;
+    privateSnapshot.reserve(_scriptedPrivateWorldMaps.size());
+    for (auto const& privatePair : _scriptedPrivateWorldMaps)
+        privateSnapshot.emplace_back(privatePair.first, privatePair.second);
+
+    for (auto const& privateEntry : privateSnapshot)
+    {
+        auto current = _scriptedPrivateWorldMaps.find(privateEntry.first);
+        if (current == _scriptedPrivateWorldMaps.end() || current->second != privateEntry.second)
+            continue;
+        Map* map = current->second;
+        // do not keep 'current' across Update/UnloadAll/delete: those can re-enter and rehash
+
+        bool const full =
+            mapUpdateStep == 0;
+
+        uint32 const mapDiff =
+            uint32(
+                full
+                ? i_timer[0].GetCurrent()
+                : 0);
+
+        if (map->CanUnload(mapDiff))
+        {
+            // unregister first so unload/destroy callbacks can not look the retiring map up
+            _scriptedPrivateWorldMaps.erase(current);
+            map->UnloadAll();
+            delete map;
+            continue;
+        }
+
+        if (m_updater.activated())
+            m_updater.schedule_update(
+                *map,
+                mapDiff,
+                diff);
+        else
+            map->Update(
+                mapDiff,
+                diff);
     }
 
     if (m_updater.activated())
@@ -281,11 +530,30 @@ void MapMgr::Update(uint32 diff)
 
     if (mapUpdateStep < 3)
     {
-        for (iter = i_maps.begin(); iter != i_maps.end(); ++iter)
+        // same base snapshot as the update pass, re-validated before each call (DelayedUpdate can reach CreateBaseMap too)
+        for (auto const& baseEntry : baseSnapshot)
         {
-            bool full = ((mapUpdateStep == 0 && !iter->second->IsBattlegroundOrArena() && !iter->second->IsDungeon()) || (mapUpdateStep == 1 && iter->second->IsBattlegroundOrArena()) || (mapUpdateStep == 2 && iter->second->IsDungeon()));
+            auto currentBase = i_maps.find(baseEntry.first);
+            if (currentBase == i_maps.end() || currentBase->second != baseEntry.second)
+                continue;
+            Map* baseMap = currentBase->second;
+            bool full = ((mapUpdateStep == 0 && !baseMap->IsBattlegroundOrArena() && !baseMap->IsDungeon()) || (mapUpdateStep == 1 && baseMap->IsBattlegroundOrArena()) || (mapUpdateStep == 2 && baseMap->IsDungeon()));
             if (full)
-                iter->second->DelayedUpdate(uint32(i_timer[mapUpdateStep].GetCurrent()));
+                baseMap->DelayedUpdate(uint32(i_timer[mapUpdateStep].GetCurrent()));
+        }
+
+        if (mapUpdateStep == 0)
+        {
+            // Same snapshot as the update pass (maps created this tick wait for the next one), re-validated before each call:
+            // DelayedUpdate can reach CreateMap as well, and an earlier unload may have retired an entry.
+            for (auto const& privateEntry : privateSnapshot)
+            {
+                auto current = _scriptedPrivateWorldMaps.find(privateEntry.first);
+                if (current == _scriptedPrivateWorldMaps.end() || current->second != privateEntry.second)
+                    continue;
+                Map* privateMap = current->second;
+                privateMap->DelayedUpdate(uint32(i_timer[0].GetCurrent()));
+            }
         }
 
         i_timer[mapUpdateStep].SetCurrent(0);
@@ -327,6 +595,18 @@ bool MapMgr::IsValidMAP(uint32 mapid, bool startUp)
 
 void MapMgr::UnloadAll()
 {
+    for (auto privateItr =
+            _scriptedPrivateWorldMaps.begin();
+        privateItr !=
+            _scriptedPrivateWorldMaps.end();)
+    {
+        privateItr->second->UnloadAll();
+        delete privateItr->second;
+        privateItr =
+            _scriptedPrivateWorldMaps.erase(
+                privateItr);
+    }
+
     for (MapMapType::iterator iter = i_maps.begin(); iter != i_maps.end();)
     {
         iter->second->UnloadAll();

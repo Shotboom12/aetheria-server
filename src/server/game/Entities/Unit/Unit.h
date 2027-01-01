@@ -1102,6 +1102,8 @@ public:
     // Unit level methods
     [[nodiscard]] uint8 GetLevel() const { return uint8(GetUInt32Value(UNIT_FIELD_LEVEL)); }
     uint8 getLevelForTarget(WorldObject const* /*target*/) const override { return GetLevel(); }
+    // The level this unit fights `opponent` with: differs from GetLevel only for a creature that scales to its opponent.
+    [[nodiscard]] uint8 GetLevelAgainst(Unit const* opponent) const;
     void SetLevel(uint8 lvl, bool showLevelChange = true);
 
     // Health methods
@@ -1735,6 +1737,7 @@ public:
     [[nodiscard]] bool CanCastDuringChannel(SpellInfo const* info) const;
     void GrantFormLandingGrace(Milliseconds duration);
     [[nodiscard]] bool HasFormLandingGrace() const;
+    [[nodiscard]] bool HasManastormMovementGrace() const;
 
     [[nodiscard]] virtual bool CanEnterWater() const = 0;
     [[nodiscard]] virtual bool CanSwim() const;

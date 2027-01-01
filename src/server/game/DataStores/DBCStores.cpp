@@ -24,9 +24,20 @@
 #include "Log.h"
 #include "SharedDefines.h"
 #include "SpellMgr.h"
+#include "StringFormat.h"
 #include "TransportMgr.h"
 #include "World.h"
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
 #include <map>
+#include <memory>
+#include <utility>
+#include <vector>
 
 typedef std::tuple<int16, int8, int32> WMOAreaTableKey;
 typedef std::map<WMOAreaTableKey, WMOAreaTableEntry const*> WMOAreaInfoByTripple;
@@ -213,6 +224,215 @@ static bool LoadDBC_assert_print(uint32 fsize, uint32 rsize, std::string const& 
     return false;
 }
 
+namespace
+{
+    // Continuation files (<Name>.dbc<suffix>, for example Spell.dbc1-manastorm) add rows that neither the base DBC nor its
+    // SQL overlay define. They are additive and strict: a malformed file, a missing base DBC or an id that is already
+    // defined stops startup instead of loading partial data. Startup-only: no reload, no entry replacement afterwards.
+    // Assumptions: the files are not modified while the server starts (the preflight and the legacy loader open the path
+    // separately), and the host is little-endian (as the legacy loader's EndianConvert is a no-op there).
+    constexpr std::array<char const*, 1> DBCContinuationSuffixes = { "1-manastorm" };
+
+    // Input limits: the staged files are at most ~5.1 MiB; the legacy loader does 32-bit arithmetic on these sizes.
+    constexpr uint64 DBCContinuationMaxFileBytes = 64ull * 1024 * 1024;
+    constexpr uint32 DBCContinuationMaxRecords = 1000000;
+
+    // Largest staged id is 3,800,279 (Spell); 8,000,000 keeps one index below ~62 MiB on x64.
+    constexpr uint32 DBCContinuationMaxId = 8000000;
+
+    // Rows handed to a main store keep pointing into the continuation store's data table and string block. The owners are
+    // deliberately never destroyed (process lifetime), so no static destruction order can free rows that are still in use.
+    std::vector<std::unique_ptr<DBCStorageBase>>& GetDBCContinuationOwners()
+    {
+        static auto* owners = new std::vector<std::unique_ptr<DBCStorageBase>>();
+        return *owners;
+    }
+
+    // Checks a WDBC file completely before any DBC loader code touches it. Returns the ids of its rows, or an error text.
+    bool PreflightDBCContinuation(std::string const& path, char const* format, std::vector<uint32>& ids, std::string& error)
+    {
+        std::error_code ec;
+        uint64 const fileSize = std::filesystem::file_size(path, ec);
+        if (ec)
+        {
+            error = "cannot read the file size";
+            return false;
+        }
+
+        if (fileSize < 20 || fileSize > DBCContinuationMaxFileBytes)
+        {
+            error = Acore::StringFormat("file size {} is outside the allowed range", fileSize);
+            return false;
+        }
+
+        std::ifstream file(path, std::ios::binary);
+        std::vector<char> bytes(fileSize);
+        if (!file || !file.read(bytes.data(), std::streamsize(fileSize)) || uint64(file.gcount()) != fileSize)
+        {
+            error = "cannot read the whole file";
+            return false;
+        }
+
+        uint32 header[5];
+        memcpy(header, bytes.data(), sizeof(header));
+        uint32 const recordCount = header[1];
+        uint32 const fieldCount = header[2];
+        uint32 const recordSize = header[3];
+        uint32 const stringSize = header[4];
+        if (header[0] != 0x43424457)
+        {
+            error = "not a WDBC file";
+            return false;
+        }
+
+        // on-disk widths: byte fields are 1 byte, everything else 4 bytes
+        std::size_t const formatLength = strlen(format);
+        if (!fieldCount || fieldCount != formatLength)
+        {
+            error = Acore::StringFormat("field count {} does not match the server format ({})", fieldCount, formatLength);
+            return false;
+        }
+
+        std::vector<uint32> offsets(formatLength);
+        uint64 expectedRecordSize = 0;
+        int32 indexField = -1;
+        for (std::size_t x = 0; x < formatLength; ++x)
+        {
+            offsets[x] = uint32(expectedRecordSize);
+            expectedRecordSize += (format[x] == 'b' || format[x] == 'X') ? 1 : 4;
+            if (format[x] == 'd' || format[x] == 'n')
+                indexField = int32(x);
+        }
+
+        if (recordSize != expectedRecordSize)
+        {
+            error = Acore::StringFormat("record size {} does not match the server format ({})", recordSize, expectedRecordSize);
+            return false;
+        }
+
+        if (indexField < 0)
+        {
+            error = "the server format has no index field";
+            return false;
+        }
+
+        if (!stringSize || fileSize != 20 + uint64(recordCount) * recordSize + stringSize)
+        {
+            error = "file length does not match the header";
+            return false;
+        }
+
+        // the legacy loader multiplies these in 32 bits
+        uint64 const parsedRecordSize = DBCFileLoader::GetFormatRecordSize(format);
+        if (recordCount > DBCContinuationMaxRecords || uint64(recordCount) * recordSize + stringSize > UINT32_MAX
+            || uint64(recordCount) * parsedRecordSize > UINT32_MAX)
+        {
+            error = "record or string data exceeds the loader's 32-bit limits";
+            return false;
+        }
+
+        char const* const data = bytes.data() + 20;
+        char const* const strings = data + uint64(recordCount) * recordSize;
+        if (strings[0] != '\0' || strings[stringSize - 1] != '\0')
+        {
+            error = "string block must start and end with a NUL";
+            return false;
+        }
+
+        ids.clear();
+        ids.reserve(recordCount);
+        for (uint32 row = 0; row < recordCount; ++row)
+        {
+            char const* const record = data + uint64(row) * recordSize;
+
+            uint32 id;
+            memcpy(&id, record + offsets[indexField], sizeof(id));
+            if (id > DBCContinuationMaxId)
+            {
+                error = Acore::StringFormat("row {} has id {} above the limit {}", row, id, DBCContinuationMaxId);
+                return false;
+            }
+
+            ids.push_back(id);
+
+            for (std::size_t x = 0; x < formatLength; ++x)
+            {
+                if (format[x] != 's')
+                    continue;
+
+                uint32 offset;
+                memcpy(&offset, record + offsets[x], sizeof(offset));
+                if (offset >= stringSize)
+                {
+                    error = Acore::StringFormat("row {} (id {}) has a string offset outside the string block", row, id);
+                    return false;
+                }
+            }
+        }
+
+        std::vector<uint32> sorted(ids);
+        std::sort(sorted.begin(), sorted.end());
+        if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end())
+        {
+            error = "duplicate ids inside the file";
+            return false;
+        }
+
+        return true;
+    }
+}
+
+template<class T>
+inline void LoadDBCContinuations(DBCStorage<T>& storage, std::string const& dbcPath, std::string const& filename, bool baseLoaded)
+{
+    for (char const* suffix : DBCContinuationSuffixes)
+    {
+        std::string const path = dbcPath + filename + suffix;
+        std::error_code ec;
+        std::filesystem::file_status const status = std::filesystem::status(path, ec);
+        if (status.type() == std::filesystem::file_type::not_found)
+            continue;
+
+        if (ec || status.type() != std::filesystem::file_type::regular)
+            ABORT("DBC continuation '{}' cannot be used (not a readable regular file).", path);
+
+        if (!baseLoaded)
+            ABORT("DBC continuation '{}' needs its base '{}', which was not loaded.", path, filename);
+
+        std::vector<uint32> ids;
+        std::string error;
+        if (!PreflightDBCContinuation(path, storage.GetFormat(), ids, error))
+            ABORT("DBC continuation '{}' is invalid: {}.", path, error);
+
+        auto continuation = std::make_unique<DBCStorage<T>>(storage.GetFormat());
+        if (!continuation->Load(path.c_str()) || continuation->GetFieldCount() != storage.GetFieldCount())
+            ABORT("DBC continuation '{}' could not be loaded.", path);
+
+        // decide every collision before the main store is touched
+        std::vector<uint32> added;
+        added.reserve(ids.size());
+        std::sort(ids.begin(), ids.end(), std::greater<uint32>());
+        for (uint32 id : ids)
+        {
+            if (!storage.LookupEntry(id))
+            {
+                added.push_back(id);
+                continue;
+            }
+
+            ABORT("DBC continuation '{}' redefines id {} of '{}' (base DBC, SQL overlay or an earlier continuation). Remove that row from the continuation file.", path, id, filename);
+        }
+
+        // register the owner first, then publish rows highest id first so the sparse index grows at most once
+        DBCStorage<T>* const owned = continuation.get();
+        GetDBCContinuationOwners().push_back(std::move(continuation));
+        for (uint32 id : added)
+            storage.SetEntry(id, const_cast<T*>(owned->LookupEntry(id)));
+
+        LOG_INFO("dbc", "DBC continuation '{}': {} rows added (highest id {}).", path, added.size(), added.empty() ? 0 : added.front());
+    }
+}
+
 template<class T>
 inline void LoadDBC(uint32& availableDbcLocales, StoreProblemList& errors, DBCStorage<T>& storage, std::string const& dbcPath, std::string const& filename, char const* dbTable = nullptr)
 {
@@ -223,7 +443,8 @@ inline void LoadDBC(uint32& availableDbcLocales, StoreProblemList& errors, DBCSt
     std::string dbcFilename = dbcPath + filename;
     bool existDBData = false;
 
-    if (storage.Load(dbcFilename.c_str()))
+    bool const baseLoaded = storage.Load(dbcFilename.c_str());
+    if (baseLoaded)
     {
         for (uint8 i = 0; i < TOTAL_LOCALES; ++i)
         {
@@ -245,6 +466,9 @@ inline void LoadDBC(uint32& availableDbcLocales, StoreProblemList& errors, DBCSt
 
     if (storage.GetNumRows())
         existDBData = true;
+
+    if (existDBData)
+        LoadDBCContinuations(storage, dbcPath, filename, baseLoaded);
 
     if (!existDBData)
     {

@@ -20,6 +20,7 @@
 #include "RBAC.h"
 #include "ChannelMgr.h"
 #include "Chat.h"
+#include "Incarnations.h"
 #include "ChatPackets.h"
 #include "Common.h"
 #include "GameTime.h"
@@ -299,6 +300,9 @@ void WorldSession::HandleMessagechatOpcode(WorldPacket& recvData)
 
         if (lang == LANG_ADDON)
         {
+            if (type == CHAT_MSG_WHISPER && to == sender->GetName() && Incarnations::HandleAddonMessage(sender, msg))
+                return;
+
             if (AddonChannelCommandHandler(this).ParseCommands(msg.c_str()))
                 return;
             // Discover support over a stock opcode before clients send the inventory extension opcode.

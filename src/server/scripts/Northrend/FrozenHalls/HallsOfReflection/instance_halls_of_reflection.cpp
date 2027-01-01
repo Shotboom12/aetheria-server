@@ -677,7 +677,8 @@ public:
                     ++ur;
                 }
         }
-        if (_falricPhaseComplete)
+        // Falric's DONE is saved but the flag isn't (instance reload, or a wipe before wave 6)
+        if (_falricPhaseComplete || GetBossState(DATA_FALRIC) == DONE)
         {
             for (; _waveNumber < 4; ++_waveNumber)
             {
@@ -734,13 +735,11 @@ public:
             _nextWaveTimer = 0;
             if (_waveNumber == 5)
             {
-                if (Creature* falric = GetCreature(DATA_FALRIC))
-                {
-                    if (falric->IsAlive())
-                        falric->AI()->DoAction(1);
-                    else
-                        _nextWaveTimer = 1;
-                }
+                Creature* falric = GetCreature(DATA_FALRIC);
+                if (falric && falric->IsAlive() && GetBossState(DATA_FALRIC) != DONE)
+                    falric->AI()->DoAction(1);
+                else
+                    _nextWaveTimer = 1; // no Falric to fight: go on to wave 6 instead of stalling at 5
             }
             else
             {
