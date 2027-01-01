@@ -442,6 +442,15 @@ def load_taught(core):
 
 TEAM_ALLIANCE, TEAM_HORDE, TEAM_ANY = 0, 1, 2     # TeamId
 BASELINE_ENTRY = 3000000000     # cw_coa_automatic entry ids of baseline rows: never a CharacterAdvancement id
+# Automatic lines (by rank 1 spell) whose ranks get no spell_ranks chain: every rank already works by itself, no script,
+# proc, talent or bonus row names rank 1 only and no two ranks stack. A chain would change nothing but the spellbook,
+# or, for the Necromancer's 500970 (Lesser and Greater Skeletal Warrior), merge different summons into one line.
+UNCHAINED_AUTOMATIC = {
+    500002, 500038, 500074, 500357, 500517, 500688, 500970, 503875, 520412, 520681, 560294, 572384,
+    572747, 575040, 704159, 706867, 707671, 800311, 800319, 800669, 800852, 801179, 801303, 801624,
+    801790, 801792, 801793, 801794, 801796, 801799, 802024, 802175, 802202, 803766, 804179, 804191,
+    804231, 804495, 804503, 804763, 804940, 805027, 805288, 805568, 806285, 807050, 807070, 807682,
+}
 # Felsworn rifts to capital cities, by the faction their SkillLineAbility.RaceMask allows (1101 Alliance,
 # 690 Horde). CoA gates them by race; Esteria's Heroes include races CoA has no mask for, so they go by faction.
 # 535602 (Stonard) is never granted in CoA and has no destination in AscensionFelswornData.h.
@@ -928,19 +937,25 @@ def main():
         if sid not in spell.index:
             raise SystemExit("required CoA support spell %d is missing from the winning source Spell.dbc" % sid)
         extra.update(closure(spell, [sid], chains))
-    taught = [(p, c) for p, c in load_taught(args.coa_core) if p in enabled_spells and c in spell.index]
+    # The parent is a sold entry's spell or an automatic one. A child whose id is in use here (Dual Wield) stays
+    # Esteria's own: forgetting the parent would take it away.
+    taken = tgt_client | tgt_server | tgt_world
+    parents = enabled_spells | {row[3] for row in signatures}
+    taught = [(p, c) for p, c in load_taught(args.coa_core)
+              if p in parents and c in spell.index and c not in taken]
     for _p, c in taught:
         extra.update(closure(spell, [c], chains))
-    taken = tgt_client | tgt_server | tgt_world
     # CoA's class baseline (AscensionCustomClassData.h ClassSpells) and the Felsworn capital rifts, granted with
     # the class (spec 0) like the automatic entries above. Left out: ids Esteria already has (stock Dodge, Block,
     # ...: Esteria's own), spells a sold entry or a taught spell owns (the sync would take away a bought spell).
+    # A spell an entry merely triggers or modifies is still offered: nothing else sells it.
+    sold_spells = {s for e, _ids in pilot for s in e["ranks"]}
     taught_children = {c for _p, c in load_taught(args.coa_core)}
     baseline_count = 0
     for i, (cls, level, sid, baseline, team) in enumerate(class_baseline(args.coa_core)):
         ranks = [(sid, level)] + [(s, max(l, level)) for s, l in chains.get(sid, [])]
         # also left out: a row with broken strings, or an effect/aura past this core's range (SpellMgr asserts)
-        if any(s not in spell.index or s in taken or s in enabled_spells or s in taught_children or
+        if any(s not in spell.index or s in taken or s in sold_spells or s in taught_children or
                not well_formed(spell, s) or any(b.startswith(("effect:", "aura:")) for b in blockers(spell, [s], {}))
                for s, _l in ranks):
             continue
@@ -1039,6 +1054,14 @@ def write_outputs(spell, icons, pilot, class_names, specs, class_specs, chains, 
         catalog.append("(%d, %d, %d, %d, %d, %d, %d, %d, '%s', 0, 1, %d, %d)" % (
             e["id"], cls, e["spec"], tab_id, kind, first if kind == 0 else 0, talent_id, req_level,
             " ".join(str(r) for r in e["requires"]), e["group"] if e.get("free") else 0, 1 if e.get("free") else 0))
+
+    # Automatic lines need their chains too: scripts, negative spell ids and bonus rows find a rank through rank 1
+    automatic = {}
+    for entry, _cls, _spec, sid, *_rest in signatures:
+        automatic.setdefault(entry, []).append(sid)
+    for line in automatic.values():
+        if len(line) > 1 and line[0] not in UNCHAINED_AUTOMATIC:
+            ranks += ["(%d, %d, %d)" % (line[0], sid, n) for n, sid in enumerate(line, 1)]
 
     for sid in sorted(extra):
         if sid not in emitted:

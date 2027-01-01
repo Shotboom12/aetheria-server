@@ -319,6 +319,17 @@ ClasslessWildcard.CoA.Resources = 1
 #        [RESTART REQUIRED]
 ClasslessWildcard.CoA.TalentReplacements = 1
 
+#    ClasslessWildcard.CoA.Post60Strength
+#        CoA class kits were authored for levels 1-60. From level 61 the spells listed
+#        in cw_coa_post60_scaling get their effects multiplied by a schedule (1.00 at
+#        60, 1.01 at 65, 1.05 at 70, 1.28 at 75, 1.40 at 80) so the Hero keeps pace
+#        with the stock class spells. This scales the part above 1.0: 0 = off,
+#        1 = as designed, 2 = double. Range 0-2.
+#        Default: 1.0
+#
+#        [RESTART REQUIRED]
+ClasslessWildcard.CoA.Post60Strength = 1.0
+
 #    ClasslessWildcard.Elemental.RarityBump
 #        Tiers above the base line's rarity, capped at legendary.
 #        Default: 1
