@@ -482,8 +482,22 @@ public:
 
     void OnPlayerLogin(Player* player) override
     {
-        if (Enabled() && IsEligibleCoAPlayer(player))
-            SynchronizeAscensionClassMechanics(player);
+        if (!Enabled() || !IsEligibleCoAPlayer(player))
+            return;
+
+        SynchronizeAscensionClassMechanics(player);
+
+        // Spells loaded from the database fire no learn hook, so a parent bought
+        // before its taught row existed gets its child here.
+        std::vector<uint32> missing;
+        for (auto const& [spellId, spell] : player->GetSpellMap())
+            if (player->HasSpell(spellId))
+                if (std::vector<uint32> const* taught = sClasslessMgr->CoATaught(spellId))
+                    missing.insert(missing.end(), taught->begin(), taught->end());
+
+        for (uint32 child : missing)
+            if (!player->HasSpell(child))
+                player->learnSpell(child);
     }
 
     // CoA's taught abilities (AscensionTaughtAbilityData.h): a spell that

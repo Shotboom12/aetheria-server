@@ -27,6 +27,12 @@
  * no world data at all.
  */
 
+#include "Chat.h"
+#include "Item.h"
+#include "ScriptedGossip.h"
+#include "SpellInfo.h"
+#include "SpellMgr.h"
+#include "WorldSession.h"
 #include "ClasslessMgr.h"
 #include "Creature.h"
 #include "DatabaseEnv.h"
@@ -38,6 +44,7 @@
 #include "ScriptMgr.h"
 #include <algorithm>
 #include <vector>
+#include <utility>
 
 using namespace ClasslessWildcard;
 
@@ -229,7 +236,152 @@ public:
     }
 };
 
+namespace
+{
+    constexpr uint32 FORTUNE_ABILITY_FIRST = 97913;
+    constexpr uint32 FORTUNE_TALENT_FIRST = 97933;
+    constexpr uint32 FORTUNE_LAST = 97952;
+    constexpr uint32 FORTUNE_PAGE_SIZE = 20;
+    constexpr uint32 FORTUNE_SENDER_BASE = 0x46540000;
+    enum FortuneAction : uint32
+    {
+        FORTUNE_SELECT = 1, FORTUNE_PAGE = 2, FORTUNE_CLOSE = 3
+    };
+
+    bool IsFortuneScroll(Item const* item)
+    {
+        return item && item->GetEntry() >= FORTUNE_ABILITY_FIRST && item->GetEntry() <= FORTUNE_LAST;
+    }
+
+    uint32 FortuneSender(Player const* player, FortuneAction action)
+    {
+        return FORTUNE_SENDER_BASE + uint32(player->GetActiveSpec()) * 4 + action;
+    }
+
+    bool CanUseFortune(Player* player, Item* item)
+    {
+        if (!player || !IsFortuneScroll(item) || item->GetOwnerGUID() != player->GetGUID() ||
+            !item->GetCount() || item->IsInTrade() || player->IsBankPos(item->GetPos()))
+            return false;
+        if (!sClasslessMgr->IsParticipant(player) ||
+            sClasslessMgr->GetState(player).mode != Mode::Classless)
+        {
+            ChatHandler(player->GetSession()).SendSysMessage("Fortune unlearning requires a Classless-path Hero.");
+            return false;
+        }
+        return player->IsAlive() && !player->IsInCombat() && !player->IsBeingTeleported();
+    }
+
+    using FortuneChoices = std::vector<std::pair<uint32, std::string>>;
+    FortuneChoices FortuneOptions(Player* player, bool talents)
+    {
+        FortuneChoices choices;
+        auto const& state = sClasslessMgr->GetState(player);
+        if (talents)
+        {
+            for (auto const& owned : state.talents)
+                if (auto const* talent = sClasslessMgr->GetTalent(owned.first))
+                    if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(talent->rankSpells[0]))
+                        choices.emplace_back(owned.first, spell->SpellName[0] ? spell->SpellName[0] : "Unnamed talent");
+        }
+        else
+        {
+            for (auto const& owned : state.abilities)
+                if (owned.second.source != GrantSource::Talent && owned.second.source != GrantSource::Companion)
+                    if (auto const* ability = sClasslessMgr->GetAbility(owned.first))
+                        choices.emplace_back(owned.first, ability->name);
+        }
+        std::sort(choices.begin(), choices.end());
+        return choices;
+    }
+
+    void ShowFortuneOptions(Player* player, Item* item, uint32 page)
+    {
+        ClearGossipMenuFor(player);
+        FortuneChoices const choices = FortuneOptions(player, item->GetEntry() >= FORTUNE_TALENT_FIRST);
+        if (choices.empty())
+        {
+            ChatHandler(player->GetSession()).SendSysMessage("You have no matching owned entries to unlearn.");
+            CloseGossipMenuFor(player);
+            return;
+        }
+        if (page >= (choices.size() + FORTUNE_PAGE_SIZE - 1) / FORTUNE_PAGE_SIZE)
+            page = 0;
+        size_t const first = size_t(page) * FORTUNE_PAGE_SIZE;
+        size_t const last = std::min(choices.size(), first + FORTUNE_PAGE_SIZE);
+        for (size_t i = first; i < last; ++i)
+            AddGossipItemFor(player, GOSSIP_ICON_CHAT, choices[i].second,
+                FortuneSender(player, FORTUNE_SELECT), choices[i].first,
+                "Unlearn this entry using one scroll? The normal Hero refund and prerequisite rules apply.", 0, false);
+        if (page)
+            AddGossipItemFor(player, GOSSIP_ICON_CHAT, "Previous", FortuneSender(player, FORTUNE_PAGE), page - 1);
+        if (last < choices.size())
+            AddGossipItemFor(player, GOSSIP_ICON_CHAT, "Next", FortuneSender(player, FORTUNE_PAGE), page + 1);
+        AddGossipItemFor(player, GOSSIP_ICON_CHAT, "Cancel", FortuneSender(player, FORTUNE_CLOSE), 0);
+        SendGossipMenuFor(player, DEFAULT_GOSSIP_MESSAGE, item->GetGUID());
+    }
+}
+
+// The owner chose plain Hero unlearning, not the donor's token/redraw policy.
+class item_aetheria_fortune_scroll : public ItemScript
+{
+public:
+    item_aetheria_fortune_scroll() : ItemScript("item_aetheria_fortune_scroll")
+    {
+    }
+
+    bool OnUse(Player* player, Item* item, SpellCastTargets const&) override
+    {
+        if (!IsFortuneScroll(item))
+            return false;
+        if (!CanUseFortune(player, item))
+        {
+            player->SendEquipError(EQUIP_ERR_CANT_DO_RIGHT_NOW, item, nullptr);
+            return true;
+        }
+        // No native redeem spell is cast; release the client's pending item-use state.
+        player->SendEquipError(EQUIP_ERR_NONE, item, nullptr);
+        ShowFortuneOptions(player, item, 0);
+        return true;
+    }
+
+    void OnGossipSelect(Player* player, Item* item, uint32 sender, uint32 action) override
+    {
+        CloseGossipMenuFor(player);
+        if (!CanUseFortune(player, item))
+            return;
+        if (sender == FortuneSender(player, FORTUNE_PAGE))
+        {
+            ShowFortuneOptions(player, item, action);
+            return;
+        }
+        // A spec switch invalidates the old menu. Item GUID/ownership are also
+        // re-resolved by the core handler before this callback.
+        if (sender != FortuneSender(player, FORTUNE_SELECT))
+            return;
+        bool const talents = item->GetEntry() >= FORTUNE_TALENT_FIRST;
+        FortuneChoices const choices = FortuneOptions(player, talents);
+        if (std::none_of(choices.begin(), choices.end(),
+            [action](auto const& choice) { return choice.first == action; }))
+            return;
+        std::string error;
+        bool const success = talents ? sClasslessMgr->UnlearnTalent(player, action, &error)
+                                     : sClasslessMgr->UnlearnAbility(player, action, &error);
+        if (!success)
+        {
+            if (!error.empty())
+                ChatHandler(player->GetSession()).SendSysMessage(error);
+            return;
+        }
+        // Unlearning is synchronous and does not remove these scrolls. Consume
+        // the exact selected stack only after its normal validation succeeds.
+        uint32 count = 1;
+        player->DestroyItemCount(item, count, true);
+    }
+};
+
 void AddClasslessLootScripts()
 {
     new ClasslessLootScript();
+    new item_aetheria_fortune_scroll();
 }

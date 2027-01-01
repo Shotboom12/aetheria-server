@@ -32,6 +32,7 @@
 #include "Tokenize.h"
 #include "WorldSession.h"
 #include <algorithm>
+#include <functional>
 #include <set>
 
 using namespace ClasslessWildcard;
@@ -39,6 +40,149 @@ using namespace ClasslessWildcard;
 namespace
 {
     constexpr char MSG_PREFIX[] = "|cff00ccff[Classless]|r ";
+    std::map<std::pair<uint8, uint16>, std::string> coaSpecializationNames;
+
+    template <typename AutomaticEntries, typename EntryOwners, typename Abilities, typename Talents,
+              typename Classes, typename Tabs, typename Owns, typename EntryName, typename AbilityPrice>
+    std::string CoAPrerequisiteMessage(std::vector<uint32> const& required, Player* player, CharState const& st,
+        AutomaticEntries const& automaticEntries, EntryOwners const& owners, Abilities const& abilities,
+        Talents const& talents, Classes const& classes, Tabs const& tabs, Owns owns, EntryName entryName,
+        AbilityPrice abilityPrice, bool elementalInPool, uint32 talentCost)
+    {
+        std::vector<std::pair<uint32, uint32>> missing;
+        std::set<uint32> visited;
+        std::vector<uint32> automaticWithoutRoots;
+        std::function<bool(uint32)> collect = [&](uint32 id)
+        {
+            if (owns(id) || !visited.insert(id).second)
+                return false;
+            auto owner = owners.find(id);
+            if (owner != owners.end())
+            {
+                uint32 level = 0;
+                if (owner->second.first)
+                {
+                    auto it = talents.find(owner->second.second);
+                    if (it != talents.end()) level = TalentReqLevel(it->second);
+                }
+                else
+                {
+                    auto it = abilities.find(owner->second.second);
+                    if (it != abilities.end() && !it->second.rankLevels.empty()) level = it->second.rankLevels[0];
+                }
+                missing.emplace_back(id, level);
+                return true;
+            }
+            auto automatic = std::find_if(automaticEntries.begin(), automaticEntries.end(),
+                [id](auto const& entry) { return entry.entry == id; });
+            if (automatic == automaticEntries.end())
+            {
+                missing.emplace_back(id, 0);
+                return true;
+            }
+            bool rootMissing = false;
+            for (uint32 prerequisite : automatic->required)
+                rootMissing = collect(prerequisite) || rootMissing;
+            if (!rootMissing)
+                automaticWithoutRoots.push_back(id);
+            return rootMissing;
+        };
+        for (uint32 id : required)
+            collect(id);
+        if (!missing.empty())
+        {
+            std::string text = "That needs ";
+            for (size_t i = 0; i < missing.size(); ++i)
+            {
+                if (i) text += ", ";
+                std::string name = entryName(missing[i].first);
+                text += name.empty() ? "an unavailable prerequisite" : name;
+                if (missing[i].second > player->GetLevel())
+                    text += Acore::StringFormat(" (level {})", missing[i].second);
+            }
+            return text + " first.";
+        }
+        if (automaticWithoutRoots.empty())
+            return "That prerequisite is not available yet.";
+        auto automaticMessage = [&](uint32 id) -> std::string
+        {
+            auto automatic = std::find_if(automaticEntries.begin(), automaticEntries.end(),
+                [id](auto const& entry) { return entry.entry == id; });
+            std::string const signature = entryName(id);
+            if (automatic == automaticEntries.end())
+                return Acore::StringFormat("That needs {} first.", signature);
+            bool treeOwned = false;
+            for (auto const& [spell, owned] : st.abilities)
+            {
+                auto a = abilities.find(spell);
+                if (a != abilities.end() && a->second.coaClass == automatic->coaClass &&
+                    a->second.coaSpec == automatic->spec) treeOwned = true;
+            }
+            for (auto const& [talent, rank] : st.talents)
+            {
+                auto t = talents.find(talent);
+                if (t != talents.end() && t->second.coaClass == automatic->coaClass &&
+                    t->second.coaSpec == automatic->spec) treeOwned = true;
+            }
+            if (treeOwned || !automatic->spec || automatic->ranks.empty() ||
+                automatic->ranks.front().level > player->GetLevel() ||
+                (automatic->team != TEAM_NEUTRAL && automatic->team != player->GetTeamId()))
+                return Acore::StringFormat("That needs {} first. Check its level and other requirements.", signature);
+            auto prerequisitesMet = [&](std::vector<uint32> const& deps)
+            {
+                for (uint32 dep : deps)
+                    if (owners.find(dep) == owners.end() || !owns(dep)) return false;
+                return true;
+        };
+        uint32 bestLevel = UINT32_MAX, bestId = UINT32_MAX;
+        std::string suggestion;
+        for (auto const& [spell, a] : abilities)
+        {
+            uint32 level = a.rankLevels.empty() ? 0 : a.rankLevels[0];
+            if (!a.enabled || !a.coaEntry || a.coaClass != automatic->coaClass || a.coaSpec != automatic->spec ||
+                st.abilities.count(spell) || level > player->GetLevel() ||
+                (a.raceId ? a.raceId != player->getRace() : a.raceMask && !(a.raceMask & player->getRaceMask())) ||
+                (a.variant && !elementalInPool) || abilityPrice(a) > st.abilityEssence ||
+                !prerequisitesMet(a.requiresEntries)) continue;
+            if (level < bestLevel || (level == bestLevel && a.coaEntry < bestId))
+            {
+                bestLevel = level; bestId = a.coaEntry; suggestion = a.name;
+            }
+        }
+        if (suggestion.empty())
+            for (auto const& [talent, t] : talents)
+            {
+                uint32 level = TalentReqLevel(t);
+                if (!t.enabled || !t.coaEntry || t.coaClass != automatic->coaClass || t.coaSpec != automatic->spec ||
+                    st.talents.count(talent) || level > player->GetLevel() || t.dependsOn ||
+                    (!t.freeEntry && talentCost > st.talentEssence) || !prerequisitesMet(t.requiresEntries)) continue;
+                if (level < bestLevel || (level == bestLevel && t.coaEntry < bestId))
+                {
+                    bestLevel = level; bestId = t.coaEntry; suggestion = entryName(t.coaEntry);
+                }
+            }
+        if (suggestion.empty())
+            return Acore::StringFormat("That needs {} first. Learn another available ability or talent in its tree "
+                                       "and meet its other requirements.", signature);
+        auto cl = classes.find(automatic->coaClass);
+        auto tab = tabs.find({ automatic->coaClass, automatic->spec });
+        std::string context = cl == classes.end() ? "" : cl->second.name;
+        if (tab != tabs.end() && !tab->second.empty())
+            context += (context.empty() ? "" : ", ") + tab->second;
+        return context.empty()
+            ? Acore::StringFormat("That needs {} first. Learn {} to unlock it, then meet its other requirements.",
+                                  signature, suggestion)
+            : Acore::StringFormat("That needs {} first. Learn {} ({}) to unlock it, then meet its other requirements.",
+                                  signature, suggestion, context);
+        };
+        std::string message;
+        for (uint32 id : automaticWithoutRoots)
+        {
+            if (!message.empty()) message += " ";
+            message += automaticMessage(id);
+        }
+        return message;
+    }
 
     std::string SpellName(uint32 spellId)
     {
@@ -1622,6 +1766,7 @@ void ClasslessMgr::LoadCoAEntries()
 {
     _coaClasses.clear();
     _coaTabs.clear();
+    coaSpecializationNames.clear();
     _coaEntryOwner.clear();
     _coaChoiceGroups.clear();
     _coaScaling.clear();
@@ -1639,13 +1784,16 @@ void ClasslessMgr::LoadCoAEntries()
     // has already put every one of them in _talents. Anything in a CoA tree
     // that is not switched on below comes back out at the end.
     std::unordered_set<uint32> coaTabs;
-    if (QueryResult tabs = WorldDatabase.Query("SELECT tab_id, class, name FROM cw_coa_tabs"))
+    if (QueryResult tabs = WorldDatabase.Query("SELECT tab_id, class, name, spec FROM cw_coa_tabs"))
         do
         {
             Field* f = tabs->Fetch();
             coaTabs.insert(f[0].Get<uint32>());
             if (cfg.coaEnable)
+            {
                 _coaTabs[f[0].Get<uint32>()] = { f[1].Get<uint8>(), f[2].Get<std::string>() };
+                coaSpecializationNames[{ f[1].Get<uint8>(), f[3].Get<uint16>() }] = f[2].Get<std::string>();
+            }
         } while (tabs->NextRow());
 
     std::unordered_set<uint32> keptTalents;
@@ -4398,6 +4546,10 @@ uint32 ClasslessMgr::StripUnearnedSpells(Player* player)
     {
         if (earned.count(spellId) || !player->HasSpell(spellId))
             return;
+        // A temporary spell is on loan from an aura, which would only lend it again.
+        auto known = player->GetSpellMap().find(spellId);
+        if (known != player->GetSpellMap().end() && known->second->State == PLAYERSPELL_TEMPORARY)
+            return;
         player->removeSpell(spellId, SPEC_MASK_ALL, false);
         ++removed;
     };
@@ -4681,9 +4833,13 @@ bool ClasslessMgr::BuyAbility(Player* player, uint32 firstSpellId, std::string* 
         if (err) *err = Acore::StringFormat("That ability requires level {}.", uint32(e->rankLevels[0]));
         return false;
     }
-    if (uint32 missing = FirstMissingCoAEntry(player, st, e->requiresEntries))
+    if (FirstMissingCoAEntry(player, st, e->requiresEntries))
     {
-        if (err) *err = Acore::StringFormat("That needs {} first.", CoAEntryName(missing));
+        if (err) *err = CoAPrerequisiteMessage(e->requiresEntries, player, st, _coaAutomatic, _coaEntryOwner, _abilities,
+            _talents, _coaClasses, coaSpecializationNames,
+            [&](uint32 id) { return OwnsCoAEntry(player, st, id); },
+            [&](uint32 id) { return CoAEntryName(id); }, [&](AbilityEntry const& a) { return AbilityCost(a); },
+            cfg.elementalInPool, cfg.talentCostPerRank);
         return false;
     }
     uint32 cost = AbilityCost(*e);
@@ -4842,9 +4998,13 @@ bool ClasslessMgr::BuyTalentRank(Player* player, uint32 talentId, std::string* e
     // A talent costs one point, not one per rank: only the first rank is
     // charged, so ranking a talent all the way to 5 still costs a single point.
     uint32 cost = (cfg.talentFlatCost && ownedRank > 0) || t->freeEntry ? 0 : cfg.talentCostPerRank;
-    if (uint32 missing = FirstMissingCoAEntry(player, st, t->requiresEntries))
+    if (FirstMissingCoAEntry(player, st, t->requiresEntries))
     {
-        if (err) *err = Acore::StringFormat("That needs {} first.", CoAEntryName(missing));
+        if (err) *err = CoAPrerequisiteMessage(t->requiresEntries, player, st, _coaAutomatic, _coaEntryOwner, _abilities,
+            _talents, _coaClasses, coaSpecializationNames,
+            [&](uint32 id) { return OwnsCoAEntry(player, st, id); },
+            [&](uint32 id) { return CoAEntryName(id); }, [&](AbilityEntry const& a) { return AbilityCost(a); },
+            cfg.elementalInPool, cfg.talentCostPerRank);
         return false;
     }
     if (st.talentEssence < cost)
