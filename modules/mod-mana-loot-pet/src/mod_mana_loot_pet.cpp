@@ -557,15 +557,37 @@ namespace
         }
     }
 
+    // A config reload that turns the feature off must also release the pets already parked on a
+    // target, or they would stay there until the player logs out.
+    void DropAllMimics()
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_mimicMutex);
+
+        for (auto itr = g_mimic.begin(); itr != g_mimic.end(); ++itr)
+        {
+            Player* player = ObjectAccessor::FindPlayer(itr->first);
+            Creature* pet  = GetCompanion(player);
+            if (!pet)
+                continue;
+
+            std::lock_guard<std::recursive_mutex> lootLock(g_fetchMutex);
+            if (g_fetch.find(itr->first) == g_fetch.end())
+                ResumeFollow(pet, player);
+        }
+
+        g_mimic.clear();
+    }
+
     // The world tick keeps the clock; the kill-credit hook starts a fetch; the player's own update
     // drives it. The pet can only ever fetch for the player who killed the creature, so no player's
     // update touches another player's fetch.
-    class ManaLootPetScript final : public WorldScript, public PlayerScript
+    // Two classes, not one: ScriptMgr::Unload deletes every registry's scripts, so an object that is
+    // both a WorldScript and a PlayerScript is deleted twice and the server crashes on stop.
+    class ManaLootPetWorldScript final : public WorldScript
     {
     public:
-        ManaLootPetScript()
-            : WorldScript("ManaLootPetWorld", { WORLDHOOK_ON_AFTER_CONFIG_LOAD, WORLDHOOK_ON_UPDATE }),
-              PlayerScript("ManaLootPetPlayer", { PLAYERHOOK_ON_UPDATE, PLAYERHOOK_ON_LOGOUT }) {}
+        ManaLootPetWorldScript()
+            : WorldScript("ManaLootPetWorld", { WORLDHOOK_ON_AFTER_CONFIG_LOAD, WORLDHOOK_ON_UPDATE }) {}
 
         void OnUpdate(uint32 /*diff*/) override
         {
@@ -630,6 +652,13 @@ namespace
             if (wasEnabled && !g_mimicEnabled.load(std::memory_order_relaxed))
                 DropAllMimics();
         }
+    };
+
+    class ManaLootPetScript final : public PlayerScript
+    {
+    public:
+        ManaLootPetScript()
+            : PlayerScript("ManaLootPetPlayer", { PLAYERHOOK_ON_UPDATE, PLAYERHOOK_ON_LOGOUT }) {}
 
         // Called from ManaLootPetUnit::OnUnitDeath, which fires once per creature after the corpse's
         // loot is generated and the lootable flag is set, so this is the earliest the corpse is really
@@ -812,27 +841,6 @@ namespace
             std::lock_guard<std::recursive_mutex> lootLock(g_fetchMutex);
             if (g_fetch.find(player->GetGUID()) == g_fetch.end())
                 ResumeFollow(pet, player);
-        }
-
-        // A config reload that turns the feature off must also release the pets already parked on a
-        // target, or they would stay there until the player logs out.
-        void DropAllMimics()
-        {
-            std::lock_guard<std::recursive_mutex> lock(g_mimicMutex);
-
-            for (auto itr = g_mimic.begin(); itr != g_mimic.end(); ++itr)
-            {
-                Player* player = ObjectAccessor::FindPlayer(itr->first);
-                Creature* pet  = GetCompanion(player);
-                if (!pet)
-                    continue;
-
-                std::lock_guard<std::recursive_mutex> lootLock(g_fetchMutex);
-                if (g_fetch.find(itr->first) == g_fetch.end())
-                    ResumeFollow(pet, player);
-            }
-
-            g_mimic.clear();
         }
 
         // Release one player's mimic state (logout, or a play-time restriction landing).
@@ -1101,6 +1109,7 @@ namespace
 
 void AddSC_ManaLootPet()
 {
+    new ManaLootPetWorldScript();
     new ManaLootPetScript();
     new ManaLootPetUnit();
 }
