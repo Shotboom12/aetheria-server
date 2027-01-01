@@ -34,3 +34,10 @@ Owner decision 2026-11-02: Allied races and other race model files that Medviten
 mod-auctionsim keeps its data file (`auctionsim.dat`, price data scraped from a live realm per its README), by owner decision 2026-11-02, because the module needs it. Provenance of the scrape is the module author's; no separate permission on file.
 
 Highest risk items: Sirus animations and any race assets taken from other servers or paid packs. Default for those is "link and instructions only", no files in the repo.
+
+## Added 2027-01-01
+
+These modules have no LICENSE file: mod-aetheria-manastorm-shop, mod-esteria-arcade, mod-esteria-casino,
+mod-esteria-crates, mod-esteria-voice, mod-esteria-worldscale, mod-ilusixn-devmenu, mod-manastorm-endless,
+mod-seamless-ocean. Permission for mod-manastorm-endless is reported by the owner (2027-01-01); no written proof is on
+file. The others follow the owner's earlier permission from Kalibros and ilusixn.

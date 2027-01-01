@@ -62,3 +62,11 @@ Aetheria is built on the work of many people. Aetheria collects and integrates o
 Original World of Warcraft assets belong to Blizzard Entertainment. No client files, MPQs or DBCs from the game are distributed here.
 
 If a credit is missing or wrong, tell the Aetheria owner and it will be fixed.
+
+## Modules added 2027-01-01
+
+- **Kalibros** (GitHub: STRHercules) - the Esteria server modules (arcade, casino, crates, voice, world scale,
+  seamless ocean and ships).
+- **ilusixn** - ilusixn Dev Menu (`modules/mod-ilusixn-devmenu`).
+- **Manastorm Endless** (`modules/mod-manastorm-endless`) - shared upstream work; the Aetheria owner reports permission
+  to publish it (2027-01-01).
