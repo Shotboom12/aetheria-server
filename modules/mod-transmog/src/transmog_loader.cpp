@@ -5,6 +5,7 @@
 
 // From SC
 void AddSC_Transmog();
+void AddSC_esteria_cosmetics();
 void AddSC_transmog_commandscript();
 void AddSC_transmog_client();
 
@@ -14,4 +15,5 @@ void Addmod_transmogScripts()
     AddSC_Transmog();
     AddSC_transmog_commandscript();
     AddSC_transmog_client();
+    AddSC_esteria_cosmetics();
 }
