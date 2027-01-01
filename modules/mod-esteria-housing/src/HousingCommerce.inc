@@ -1610,7 +1610,7 @@
             ClearGossipMenuFor(player);
             if (OpenService(player, creature))
                 return true;
-            AddGossipItemFor(player, GOSSIP_ICON_CHAT, "This shop needs the Esteria housing client.", 0, 0);
+            AddGossipItemFor(player, GOSSIP_ICON_CHAT, "This shop needs the Aetheria housing client.", 0, 0);
             SendGossipMenuFor(player, DEFAULT_GOSSIP_MESSAGE, creature);
             return true;
         }
@@ -1626,7 +1626,7 @@
             ClearGossipMenuFor(player);
             if (OpenService(player, go))
                 return true;
-            AddGossipItemFor(player, GOSSIP_ICON_CHAT, "This needs the Esteria housing client.", 0, 0);
+            AddGossipItemFor(player, GOSSIP_ICON_CHAT, "This needs the Aetheria housing client.", 0, 0);
             SendGossipMenuFor(player, DEFAULT_GOSSIP_MESSAGE, go->GetGUID());
             return true;
         }

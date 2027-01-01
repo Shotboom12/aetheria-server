@@ -1671,7 +1671,7 @@
         ClearGossipMenuFor(player);
         if (OpenCollection(player, creature))
             return true; // the window, a service's own frame, or a gossip menu it sent
-        AddGossipItemFor(player, GOSSIP_ICON_CHAT, "This needs the Esteria housing client.", 0, 0);
+        AddGossipItemFor(player, GOSSIP_ICON_CHAT, "This needs the Aetheria housing client.", 0, 0);
         SendGossipMenuFor(player, DEFAULT_GOSSIP_MESSAGE, creature);
         return true;
     }
@@ -1686,7 +1686,7 @@
             ClearGossipMenuFor(player);
             if (OpenCollection(player, go))
                 return true;
-            AddGossipItemFor(player, GOSSIP_ICON_CHAT, "This needs the Esteria housing client.", 0, 0);
+            AddGossipItemFor(player, GOSSIP_ICON_CHAT, "This needs the Aetheria housing client.", 0, 0);
             SendGossipMenuFor(player, DEFAULT_GOSSIP_MESSAGE, go->GetGUID());
             return true;
         }

@@ -910,7 +910,7 @@
             ClearGossipMenuFor(player);
             if (s_config.enabled && s_loaded && OpenAdventure(player, go))
                 return true;
-            AddGossipItemFor(player, GOSSIP_ICON_CHAT, "This needs the Esteria housing client.", 0, 0);
+            AddGossipItemFor(player, GOSSIP_ICON_CHAT, "This needs the Aetheria housing client.", 0, 0);
             SendGossipMenuFor(player, DEFAULT_GOSSIP_MESSAGE, go->GetGUID());
             return true;
         }
