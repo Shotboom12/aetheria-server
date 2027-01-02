@@ -74,6 +74,15 @@ constexpr uint8 NoSeat = 0xFF;
 // turnRate matches the hull's Vehicle row (tools/make_test_map.py HULLS, tools/stage_ships.py HULLS).
 // cannonSeats: the seats a cannon mount takes, in the order cannons are added; deckSeat/deckEntry: the galleon deck.
 // Append new hulls at the end. HullStatBit preserves the retired Raider slot.
+// A real ship cannot spin on the spot: the share of the art's turn rate a hull really turns at.
+// Smaller is quicker: full circles at full speed take about 6 s (rowboats), 9-11 s (longboats), 17 s (sloops),
+// 28 s (tier IV) and 42 s (tier V). How fast the rudder comes over follows from the turn rate this gives
+// (kShipRudderPerTurn in the client's InputControl.cpp, PirateRudderPerTurn in SeamlessShips.cpp).
+inline float HelmShare(uint8 tier)
+{
+    return tier <= 1 ? 0.42f : tier == 2 ? 0.36f : tier == 3 ? 0.26f : tier == 4 ? 0.23f : 0.21f;
+}
+
 struct Hull
 {
     uint32 entry;
@@ -86,6 +95,13 @@ struct Hull
     uint32 deckEntry;
     char const* shipClass; // Vessel design, independent of the account unlock and upgrade tier.
 };
+
+// How much bigger than its art a hull is drawn, by the hull whose art it uses. ShipDecks.inl (server and client)
+// holds the deck already scaled by this, so change the two together.
+inline float HullScale(uint32 modelHull) { return modelHull == 9610009 ? 1.5f : 1.0f; }
+
+// Default size of the cannons mounted on a hull (1 = the art's own size).
+inline float CannonSize(uint32 hull) { return hull == 9610009 || hull == 9610010 ? 0.7f : 1.0f; }
 
 #define NO_CANNONS { NoSeat, NoSeat, NoSeat, NoSeat, NoSeat, NoSeat }
 
@@ -171,6 +187,8 @@ namespace SeamlessShips
     bool ClearRoute(Creature* ship, Position& end);
     bool UnderFire(Creature* ship);
     void PrepareDeck(Player* captain, Creature* ship);
+    uint32 ResizeCannons(Player* captain, float size);
+    bool HasDeckCannon(Creature* ship);
     void OnShipSpawned(Player* captain, Creature* ship);    // health, speed, cannons, deck, colours
     void OnShipDespawning(Player* captain, Creature* ship); // keeps the hull's damage; removes cannons and deck
     bool CanRecoverHearth(Player* captain, uint32 entry);

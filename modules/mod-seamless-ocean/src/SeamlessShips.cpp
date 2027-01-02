@@ -48,6 +48,7 @@
 #include "ScriptMgr.h"
 #include "SpellAuraEffects.h"
 #include "SpellInfo.h"
+#include "MoveSpline.h"
 #include "SpellScript.h"
 #include "SpellScriptLoader.h"
 #include "StringConvert.h"
@@ -230,7 +231,7 @@ namespace
     // Loaded at login, written through as it changes (stats in batches). An account plays one character at a time,
     // so the account-wide parts (tiers, upgrades) cached here cannot change behind its back.
     using ShipFit = std::array<int32, 9>;
-    using CannonFit = std::array<int32, 4>;
+    using CannonFit = std::array<int32, 5>; // x, y, z (cm), yaw (deg), size (%, 0: default)
     using ShipPiece = std::array<int32, 6>;
 
     struct HoldItem
@@ -308,13 +309,13 @@ namespace
         uint32 guid = player->GetGUID().GetCounter();
         uint32 account = player->GetSession()->GetAccountId();
 
-        if (QueryResult rows = CharacterDatabase.Query("SELECT hull,slot,x,y,z,yaw FROM seamless_ship_cannon WHERE guid={}", guid))
+        if (QueryResult rows = CharacterDatabase.Query("SELECT hull,slot,x,y,z,yaw,size FROM seamless_ship_cannon WHERE guid={}", guid))
             do
             {
                 Field* fields = rows->Fetch();
                 auto& fit = d->guns[fields[0].Get<uint32>()][fields[1].Get<uint8>()];
                 for (size_t i = 0; i < fit.size(); ++i)
-                    fit[i] = fields[i + 2].Get<int32>();
+                    fit[i] = i == 4 ? int32(fields[i + 2].Get<uint16>()) : fields[i + 2].Get<int32>();
             } while (rows->NextRow());
 
         if (QueryResult rows = CharacterDatabase.Query("SELECT hull,slot,decor,x,y,z,yaw,scale "
@@ -739,6 +740,9 @@ namespace
     // A cannon or the deck, with a fixed GUID derived from the captain (Map::SeamlessTransfer keeps GUIDs).
     Position YardPosition(int32 const* v);
 
+    // Set in game with .seamless cannonsize; 0 uses each hull's default. Forgotten on restart.
+    std::atomic<float> CannonSizeChoice{0.0f};
+
     void InstallMount(Player* captain, Creature* ship, uint32 entry, uint8 seat)
     {
         Map* map = ship->GetMap();
@@ -767,6 +771,15 @@ namespace
             auto fit = fits.find(entry - FirstCannonEntry + 1);
             if (fit != fits.end())
                 mount->CustomData.GetDefault<VehicleRules>("VehicleRules")->seat = YardPosition(fit->second.data());
+        }
+
+        if (entry >= FirstCannonEntry && entry < FirstDeckEntry)
+        {
+            float chosen = CannonSizeChoice;
+            auto const& sizes = Data(captain)->guns[ship->GetEntry()];
+            if (auto saved = sizes.find(entry - FirstCannonEntry + 1); chosen <= 0.0f && saved != sizes.end())
+                chosen = saved->second[4] * 0.01f;
+            mount->SetObjectScale(chosen > 0.0f ? chosen : CannonSize(ship->GetEntry()));
         }
 
         mount->InitSummon();
@@ -862,14 +875,14 @@ namespace
     constexpr PirateClass Pirates[] =
     {
         // hull       hp   hit  reload range   timber coins  gold     weights
-        { 9610009, 12000,  450, 3500, 72,     4, 6, 1, 2,  8, 15, { 40, 18, 10 } }, // Blackwater Sloop
-        { 9610071, 45000,  900, 3500, 78,    10,14, 4, 6, 30, 50, {  0,  0, 18 } }, // Blackwater Galleon
-        { 9610068,  7500,  260, 4000, 65,     2, 4, 1, 1,  4,  8, { 25, 10,  5 } }, // Bilgewater Runner
-        { 9610010,  9500,  320, 3250, 68,     3, 5, 1, 2,  6, 11, { 25, 12,  8 } }, // Duskwake Cutter
-        { 9610067, 15500,  520, 4400, 73,     5, 7, 1, 3, 10, 18, { 10, 15, 10 } }, // Saltfang Barge
-        { 9610008, 23000,  625, 3650, 77,     6, 9, 2, 3, 16, 25, {  0, 25, 16 } }, // Dreadwake Frigate
-        { 9610011, 29500,  710, 3800, 75,     8,11, 2, 4, 21, 32, {  0, 20, 18 } }, // Redwake Privateer
-        { 9610007, 52000, 1050, 4800, 80,    11,15, 4, 6, 35, 55, {  0,  0, 15 } }  // Blackiron Ironclad
+        { 9610009, 12000,  1400, 3500, 72,     4, 6, 1, 2,  8, 15, { 40, 18, 10 } }, // Blackwater Sloop
+        { 9610071, 45000,  3400, 3500, 78,    10,14, 4, 6, 30, 50, {  0,  0, 18 } }, // Blackwater Galleon
+        { 9610068,  7500,  1100, 4000, 65,     2, 4, 1, 1,  4,  8, { 25, 10,  5 } }, // Bilgewater Runner
+        { 9610010,  9500,  1200, 3250, 68,     3, 5, 1, 2,  6, 11, { 25, 12,  8 } }, // Duskwake Cutter
+        { 9610067, 15500,  1600, 4400, 73,     5, 7, 1, 3, 10, 18, { 10, 15, 10 } }, // Saltfang Barge
+        { 9610008, 23000,  2200, 3650, 77,     6, 9, 2, 3, 16, 25, {  0, 25, 16 } }, // Dreadwake Frigate
+        { 9610011, 29500,  2500, 3800, 75,     8,11, 2, 4, 21, 32, {  0, 20, 18 } }, // Redwake Privateer
+        { 9610007, 52000, 4000, 4800, 80,    11,15, 4, 6, 35, 55, {  0,  0, 15 } }  // Blackiron Ironclad
     };
     static_assert(std::size(Pirates) == LastPirateEntry - PirateSloopEntry + 1);
 
@@ -1621,6 +1634,35 @@ namespace
         void UpdateAI(uint32 /*diff*/) override { }
     };
 
+    // A pirate's shot at a spot on the sea (see the aimed cannons below).
+    void PirateShot(Creature* pirate, float x, float y);
+    constexpr float AimBallSpeed = 110.0f; // yards a second, along the water: the one number for how fast shot flies
+    constexpr float PirateAimError = 9.0f;        // yards a pirate's shot may stray at any range
+    constexpr float PirateAimErrorPerYard = 0.34f; // and this much more for each yard of range
+
+    // How pirate and patrol ships handle under way. Change these to make them more or less nimble.
+    constexpr float PirateFightPace = 0.65f;    // share of their top speed while fighting
+    // A pirate in a turn slides a little outward: her bow is drawn this far inside her course. The client works out
+    // the same angle (ShipSwell.h), so a change here belongs there too.
+    constexpr float PirateSlipSecs = 0.4f;     // her slide, as a share of her rudder time, like a player's ship
+    constexpr float PirateDriftMost = 0.45f;   // radians
+
+    struct ShipYaw : public DataMap::Base
+    {
+        float yaw = 0.0f;
+    };
+
+    constexpr float PirateChaseRange = 110.0f;  // yards: farther off than this they go flat out
+    constexpr float PirateTurnShare = 0.8f;     // share of the hull's turn rate (a player's ship, hard over: 0.8)
+    constexpr float PirateCreep = 1.5f;         // yards a second: the slowest they are sent
+    // A pirate's guns are in her sides: she must bring a side to bear, then takes a moment to lay them. She aims where
+    // her prey was heading when she began, so a turn made in that moment throws the shot off.
+    constexpr float PirateGunArc = 0.79f;       // radians either side of each beam, like a player's cannon
+    constexpr uint32 PirateAimMs = 1500;        // from picking the spot to firing
+    // Seconds from amidships to hard over: this over the hull's turn rate, so a big ship is slow to start and stop.
+    constexpr float PirateRudderPerTurn = 1.15f, PirateRudderLeast = 1.2f, PirateRudderMost = 5.0f;
+    constexpr float PirateTurnDrag = 0.3f;      // share of her speed lost in her hardest turn
+
     struct npc_seamless_pirateAI : public ScriptedAI
     {
         explicit npc_seamless_pirateAI(Creature* creature) : ScriptedAI(creature) { }
@@ -1637,20 +1679,33 @@ namespace
 
         int direction = 1;
         bool returning = false;
+        float way = 0.0f;  // yards a second she is making now
+        float swing = 0.0f; // radians a second she is coming round, + to port
+        ObjectGuid watched; // the ship whose movement is being read, to lead the shot
+        float watchX = 0, watchY = 0, preyVx = 0, preyVy = 0;
+        uint32 watchMs = 0;
+        uint32 aimLeft = 0; // ms until the guns fire at the spot picked; 0: not aiming
+        float aimX = 0, aimY = 0;
+        float pace = 1.0f; // share of top speed she is working up to
 
         void Reset() override
         {
             crews.clear();
             target.Clear();
             fireTimer = 3000;
+            aimLeft = 0;
             lifeTimer = PirateLifeMs;
             idleTimer = thinkTimer = escapeMs = 0;
+            way = 0.0f;
+            swing = 0.0f;
+            pace = 1.0f;
             direction = 1;
             returning = false;
             me->CustomData.GetDefault<VehicleRules>("VehicleRules")->restrictedDamage = true;
             me->SetWaterWalking(true);
             me->SetRegeneratingHealth(false);
             me->SetReactState(REACT_PASSIVE);
+            me->SetObjectScale(HullScale(SailPlan(me->GetEntry()).modelHull));
             uint32 health = SailPlan(me->GetEntry()).health;
             me->SetCreateHealth(health);
             me->SetStatFlatModifier(UNIT_MOD_HEALTH, BASE_VALUE, float(health));
@@ -1709,8 +1764,32 @@ namespace
             return best;
         }
 
+        // Called once a think (250 ms). A drifting ship keeps her facing; otherwise she comes round no faster than
+        // her hull turns, and gathers or loses way gradually.
         bool Steer(float heading, bool drift = false)
         {
+            constexpr float Step = 0.25f;
+
+            float turning = 0.0f, most = 0.0f;
+            // Her weight, as a player's ship has it (the client's ShipSwell.h holds the same figures).
+            Hull const* own = FindHull(SailPlan(me->GetEntry()).modelHull);
+            float const weight = own ? std::clamp(PirateRudderPerTurn / (own->turnRate * HelmShare(own->tier)),
+                PirateRudderLeast, PirateRudderMost) : PirateRudderLeast;
+            if (!drift)
+                if (Hull const* hull = FindHull(SailPlan(me->GetEntry()).modelHull))
+                {
+                    // The helm comes over and back gradually, so she starts and ends a turn in a curve.
+                    most = hull->turnRate * HelmShare(hull->tier) * PirateTurnShare;
+                    float const change = std::remainder(heading - me->GetOrientation(), 2.0f * float(M_PI));
+                    float const secs = weight;
+                    float const gain = most / secs * Step;
+                    // Ease off in time to come out on the new heading: a heavy ship starts well before it.
+                    float const want = std::min({ most, std::abs(change) * 1.2f,
+                        std::sqrt(2.0f * most / secs * std::abs(change)) * 0.9f });
+                    turning = swing + std::clamp(std::copysign(want, change) - swing, -gain, gain);
+                    heading = Position::NormalizeOrientation(me->GetOrientation() + turning * Step);
+                }
+
             Position end(me->GetPositionX() + 12.0f * std::cos(heading),
                 me->GetPositionY() + 12.0f * std::sin(heading), me->GetPositionZ(), drift ? me->GetOrientation() : heading);
             if (!SafeCourse(me, end))
@@ -1718,7 +1797,17 @@ namespace
 
             Movement::MoveSplineInit sail(me);
             sail.MoveTo(end.GetPositionX(), end.GetPositionY(), end.GetPositionZ(), false);
-            sail.SetVelocity(me->IsSummon() ? me->GetSpeed(MOVE_SWIM) : 12.0f);
+            float const top = me->IsSummon() ? me->GetSpeed(MOVE_SWIM) : 12.0f;
+            swing = turning;
+            float const drag = most > 0.0f ? PirateTurnDrag * std::min(1.0f, std::abs(swing) / most) : 0.0f;
+            float const goal = top * pace * (1.0f - drag);
+            me->CustomData.GetDefault<ShipYaw>("SeamlessYaw")->yaw =
+                std::clamp(swing * weight * PirateSlipSecs, -PirateDriftMost, PirateDriftMost) * std::min(1.0f, way / 12.0f);
+            // She gathers way slowly, and loses it slower still as it runs out: the heavier, the longer.
+            float const lose = top / (3.0f + 2.5f * weight) * (0.4f + 1.2f * std::min(1.0f, way / std::max(top, 1.0f)));
+            way = way < goal ? std::min(goal, way + top / (3.0f + 1.25f * weight) * Step)
+                             : std::max(goal, way - lose * Step);
+            sail.SetVelocity(std::max(way, PirateCreep));
             if (drift)
                 sail.SetOrientationFixed(true);
             sail.Launch();
@@ -1741,6 +1830,8 @@ namespace
             }
 
             me->StopMoving();
+            way = swing = 0.0f;
+            me->CustomData.GetDefault<ShipYaw>("SeamlessYaw")->yaw = 0.0f;
         }
 
         void UpdateAI(uint32 diff) override
@@ -1775,6 +1866,7 @@ namespace
             if (roaming && !prey)
             {
                 escapeMs = 0;
+                pace = 1.0f;
                 Patrol();
                 return;
             }
@@ -1782,8 +1874,13 @@ namespace
             if (!prey)
             {
                 idleTimer += 250;
-                if (idleTimer == 250)
+                pace = 0.0f; // nobody left to chase: she runs on and comes to rest
+                if (way > 0.0f && (way <= PirateCreep || !Steer(me->GetOrientation())))
+                {
                     me->StopMoving();
+                    way = swing = 0.0f;
+                    me->CustomData.GetDefault<ShipYaw>("SeamlessYaw")->yaw = 0.0f;
+                }
 
                 if (idleTimer >= PirateIdleMs)
                     me->DespawnOrUnsummon();
@@ -1794,6 +1891,7 @@ namespace
             idleTimer = 0;
             PirateClass const& type = SailPlan(me->GetEntry());
             float dist = me->GetExactDist2d(prey);
+            pace = dist > PirateChaseRange ? 1.0f : PirateFightPace;
             // Spiral in from the flank, run parallel at range, and open the distance if rushed.
             float bearing = me->GetAngle(prey);
             float angle = float(M_PI) * 0.5f + std::clamp((type.orbit - dist) / 30.0f, -0.95f, 1.05f);
@@ -1820,16 +1918,68 @@ namespace
                     if (Steer(bearing - turn * angle))
                         turn = -turn;
                     else
+                    {
                         me->StopMoving();
+                        way = swing = 0.0f;
+                        me->CustomData.GetDefault<ShipYaw>("SeamlessYaw")->yaw = 0.0f;
+                    }
                 }
             }
             else
                 escapeMs = 0;
 
-            if (!fireTimer && dist >= 35.0f && dist <= 90.0f)
+            // How fast the prey is going, read once a second.
+            if (watched != prey->GetGUID())
             {
-                me->CastSpell(prey, SPELL_PIRATE_SHOT, true);
-                fireTimer = type.reloadMs;
+                watched = prey->GetGUID();
+                aimLeft = 0;
+                preyVx = preyVy = 0;
+                watchX = prey->GetPositionX();
+                watchY = prey->GetPositionY();
+                watchMs = 0;
+            }
+            else if ((watchMs += 250) >= 1000)
+            {
+                preyVx = (prey->GetPositionX() - watchX) * 1000.0f / watchMs;
+                preyVy = (prey->GetPositionY() - watchY) * 1000.0f / watchMs;
+                watchX = prey->GetPositionX();
+                watchY = prey->GetPositionY();
+                watchMs = 0;
+            }
+
+            // How far the prey lies from the middle of whichever side faces it.
+            ShipYaw const* slide = me->CustomData.Get<ShipYaw>("SeamlessYaw");
+            float const bow = me->GetOrientation() + (slide ? slide->yaw : 0.0f);
+            float const offBeam = [&](float x, float y) {
+                float const turn = std::remainder(std::atan2(y - me->GetPositionY(), x - me->GetPositionX()) - bow,
+                    2.0f * float(M_PI));
+                return std::abs(std::abs(turn) - float(M_PI) * 0.5f);
+            }(aimLeft ? aimX : prey->GetPositionX(), aimLeft ? aimY : prey->GetPositionY());
+
+            if (aimLeft)
+            {
+                if (aimLeft > 250)
+                    aimLeft -= 250;
+                else
+                {
+                    aimLeft = 0;
+                    // She has swung too far to fire where she meant to: lay the guns again.
+                    if (offBeam <= PirateGunArc + 0.15f)
+                    {
+                        PirateShot(me, aimX, aimY);
+                        fireTimer = type.reloadMs - PirateAimMs;
+                    }
+                }
+            }
+            else if (!fireTimer && dist >= 35.0f && dist <= 90.0f && offBeam <= PirateGunArc)
+            {
+                // Lead the prey along its course as it is now, then stray by chance: pirates aim by eye.
+                float const ahead = PirateAimMs * 0.001f + dist / AimBallSpeed;
+                float const stray = frand(0.0f, PirateAimError + dist * PirateAimErrorPerYard);
+                float const way_ = frand(0.0f, 2.0f * float(M_PI));
+                aimX = prey->GetPositionX() + preyVx * ahead + std::cos(way_) * stray;
+                aimY = prey->GetPositionY() + preyVy * ahead + std::sin(way_) * stray;
+                aimLeft = PirateAimMs;
             }
         }
 
@@ -1996,9 +2146,54 @@ namespace SeamlessShips
         return false;
     }
 
+    // Cannons and deck pieces saved before a hull was enlarged sit inside it: move any that are off the deck and
+    // would be on it at the new size. Only in memory; placing one again saves the new spot.
+    static void GrowSavedSpot(uint32 hull, int32* cm)
+    {
+        float const scale = HullScale(hull);
+        Position const saved(cm[0] * 0.01f, cm[1] * 0.01f, cm[2] * 0.01f);
+        Position const grown(saved.GetPositionX() * scale, saved.GetPositionY() * scale, saved.GetPositionZ() * scale);
+        if (scale != 1.0f && !OnDeck(hull, saved, true) && OnDeck(hull, grown, true))
+            for (int i = 0; i < 3; ++i)
+                cm[i] = int32(std::round(cm[i] * scale));
+    }
+
     static bool Walkable(uint32 entry, Position const& pos)
     {
         return OnDeck(entry, pos);
+    }
+
+    bool HasDeckCannon(Creature* ship)
+    {
+        if (ship && ship->GetVehicleKit())
+            for (auto const& [seatId, seat] : ship->GetVehicleKit()->Seats)
+                if (Unit* mount = ship->GetVehicleKit()->GetPassenger(seatId))
+                    if (mount->GetEntry() >= FirstCannonEntry && mount->GetEntry() < FirstDeckEntry)
+                        return true;
+
+        return false;
+    }
+
+    // Resizes the cannons on the ship the captain is steering or standing on, and any mounted later.
+    uint32 ResizeCannons(Player* captain, float size)
+    {
+        CannonSizeChoice = size;
+        Unit* ship = captain->GetVehicleBase();
+        if (!ship && captain->m_movementInfo.transport.guid)
+            ship = ObjectAccessor::GetUnit(*captain, captain->m_movementInfo.transport.guid);
+
+        Vehicle* kit = ship ? ship->GetVehicleKit() : nullptr;
+        uint32 count = 0;
+        if (kit)
+            for (auto const& seat : kit->Seats)
+                if (Unit* gun = ObjectAccessor::GetUnit(*ship, seat.second.Passenger.Guid))
+                    if (gun->GetEntry() >= FirstCannonEntry && gun->GetEntry() < FirstDeckEntry)
+                    {
+                        gun->SetObjectScale(size > 0.0f ? size : CannonSize(ship->GetEntry()));
+                        ++count;
+                    }
+
+        return count;
     }
 
     void PrepareDeck(Player* captain, Creature* ship)
@@ -2035,6 +2230,12 @@ namespace SeamlessShips
 
         if (!tier)
             return;
+
+        ship->SetObjectScale(HullScale(ship->GetEntry()));
+        for (auto& [slot, gun] : Data(captain)->guns[ship->GetEntry()])
+            GrowSavedSpot(ship->GetEntry(), gun.data());
+        for (auto& [slot, piece] : Data(captain)->pieces[ship->GetEntry()])
+            GrowSavedSpot(ship->GetEntry(), piece.data() + 1);
 
         ShipData* d = Data(captain);
         ApplyName(captain, ship);
@@ -2685,6 +2886,290 @@ namespace
 
 #include "Shipyard.inc"
 
+    // ---------------------------------------------------------------------------------------- aimed cannons
+    // The captain points a deck cannon and fires; the ball flies straight and strikes whatever hull is where it goes.
+    constexpr float AimMinRange = 8.0f;
+    constexpr float AimMaxRange = 110.0f;
+    constexpr float AimArc = 0.79f;       // radians either side of where the gun points
+    constexpr float AimGunLag = 25.0f;     // yards the captain's client may place its cannon from where the server has it
+    constexpr uint32 AimPacketAge = 600;   // ms: the most a steered ship is carried on past her last reported spot
+    constexpr float AimArcHeight = 0.06f; // top of the ball's arc, as a share of the range
+    constexpr float AimHullTall = 12.0f;  // a ball higher than this passes over: hull, deck and lower sails count
+    constexpr float AimMargin = 3.0f;     // yards of grace round a hull for a captain's shot: the drawn sea rolls
+    constexpr uint32 AimReloadMs = 3000;
+    constexpr uint32 AimStepMs = 50;
+
+    struct AimGun : public DataMap::Base
+    {
+        uint32 readyAt = 0;
+    };
+
+    void SendAround(WorldObject* from, std::string const& line)
+    {
+        for (auto const& ref : from->GetMap()->GetPlayers())
+            if (Player* p = ref.GetSource(); p && p->IsWithinDist(from, 300.0f))
+                UiSend(p, line);
+    }
+
+    // Where a unit is this instant. A creature under way only stores its position every so often.
+    void LivePosition(Unit* unit, float& x, float& y)
+    {
+        x = unit->GetPositionX();
+        y = unit->GetPositionY();
+
+        if (unit->IsCreature() && !unit->HasUnitMovementFlag(MOVEMENTFLAG_ONTRANSPORT) && unit->movespline->Initialized()
+            && !unit->movespline->Finalized())
+        {
+            auto const now = unit->movespline->ComputePosition();
+            x = now.x;
+            y = now.y;
+        }
+        // A steered ship only reports her spot now and then: carry her on along her heading since the last report.
+        else if (unit->IsCreature() && unit->GetCharmerGUID().IsPlayer()
+            && unit->HasUnitMovementFlag(MOVEMENTFLAG_FORWARD))
+        {
+            uint32 const age = std::min(AimPacketAge, getMSTimeDiff(unit->m_movementInfo.time, getMSTime()));
+            float const way = unit->GetSpeed(MOVE_SWIM) * age * 0.001f;
+            x += std::cos(unit->GetOrientation()) * way;
+            y += std::sin(unit->GetOrientation()) * way;
+        }
+    }
+
+    // True when the point lies on the unit: inside a ship's waterline footprint, or within a creature's reach.
+    bool BallStrikes(Unit* unit, float ux, float uy, float x, float y, float margin) // the unit taken to be at ux, uy
+    {
+        float const dx = x - ux, dy = y - uy;
+
+        if (!IsShipEntry(unit->GetEntry()))
+        {
+            float const reach = unit->GetCombatReach() + margin;
+            return dx * dx + dy * dy <= reach * reach;
+        }
+
+        ShipYaw const* slide = unit->CustomData.Get<ShipYaw>("SeamlessYaw");
+        float const heading = unit->GetOrientation() + (slide ? slide->yaw : 0.0f); // the way her bow is drawn
+        float const c = std::cos(heading), s = std::sin(heading);
+        float const along = dx * c + dy * s, across = dy * c - dx * s;
+        WaterHull const hull = Footprint(unit->GetEntry());
+        return along >= hull.stern - margin && along <= hull.bow + margin && std::abs(across) <= hull.beam + margin;
+    }
+
+    class AimedBall : public BasicEvent
+    {
+    public:
+        AimedBall(Creature* ship, ObjectGuid gun, Position const& from, float bearing, float range, float muzzle,
+            uint32 damage, uint32 spell, float margin, uint64 start)
+            : _ship(ship), _gun(gun), _from(from), _bearing(bearing), _range(range), _muzzle(muzzle), _damage(damage),
+              _spell(spell), _margin(margin), _start(start) { }
+
+        bool Execute(uint64 time, uint32 /*diff*/) override
+        {
+            Unit* gun = ObjectAccessor::GetUnit(*_ship, _gun);
+
+            if (!gun)
+                return true;
+
+            float const from = _flown;
+            // By time passed: a server tick is often longer than AimStepMs, and the ball must not fall behind the one drawn.
+            _flown = std::min(_range, AimBallSpeed * float(time - _start) * 0.001f);
+
+            std::list<Unit*> around;
+            Acore::AnyUnitInObjectRangeCheck check(_ship, AimMaxRange + 60.0f);
+            Acore::UnitListSearcher<Acore::AnyUnitInObjectRangeCheck> searcher(_ship, around, check);
+            Cell::VisitObjects(_ship, searcher, AimMaxRange + 60.0f);
+
+            // Where everything is now, beside where it was at the last look, so nothing is stepped over in between.
+            struct Track { Unit* unit; float x0, y0, x1, y1; };
+            std::vector<Track> tracks;
+            for (Unit* unit : around)
+            {
+                if (unit == _ship || HullOf(unit) == _ship || IsMountEntry(unit->GetEntry()))
+                    continue;
+
+                float x1, y1;
+                LivePosition(unit, x1, y1);
+                auto const before = _seen.find(unit->GetGUID());
+                float const x0 = before != _seen.end() ? before->second.first : x1;
+                float const y0 = before != _seen.end() ? before->second.second : y1;
+                tracks.push_back({ unit, x0, y0, x1, y1 });
+                _seen[unit->GetGUID()] = { x1, y1 };
+            }
+
+            for (float at = std::min(from + 1.0f, _flown); at <= _flown + 0.01f && _flown > from; at += 1.0f)
+            {
+                float const t = at / _range;
+                float const height = _muzzle * (1.0f - t) + 4.0f * AimArcHeight * _range * t * (1.0f - t);
+
+                if (height > AimHullTall)
+                    continue;
+
+                float const x = _from.GetPositionX() + std::cos(_bearing) * at;
+                float const y = _from.GetPositionY() + std::sin(_bearing) * at;
+
+                float const part = std::clamp((at - from) / (_flown - from), 0.0f, 1.0f);
+                for (Track const& track : tracks)
+                {
+                    Unit* unit = track.unit;
+                    if (!BallStrikes(unit, track.x0 + (track.x1 - track.x0) * part, track.y0 + (track.y1 - track.y0) * part,
+                            x, y, _margin))
+                        continue;
+
+                    if (Unit* victim = ShotVictim(gun, unit))
+                    {
+                        Report(Acore::StringFormat("Hit! {} takes {} damage.", victim->GetName(), _damage));
+                        Hit(gun, victim, _damage, sSpellMgr->GetSpellInfo(_spell));
+                        Land(x, y, _from.GetPositionZ() + height, true);
+                        return true;
+                    }
+                }
+            }
+
+            // How close the ball is passing to anything it could hit, to tell the gunner by how much he missed.
+            for (Unit* unit : around)
+                if (unit != _ship && HullOf(unit) != _ship && !IsMountEntry(unit->GetEntry()) && IsShipEntry(unit->GetEntry())
+                    && ShotVictim(gun, unit))
+                {
+                    float ux, uy;
+                    LivePosition(unit, ux, uy);
+                    float const gap = std::hypot(_from.GetPositionX() + std::cos(_bearing) * _flown - ux,
+                        _from.GetPositionY() + std::sin(_bearing) * _flown - uy);
+                    if (gap < _closest)
+                    {
+                        _closest = gap;
+                        _closestName = unit->GetName();
+                    }
+                }
+
+            if (_flown >= _range)
+            {
+                Report(_closest < 80.0f ? Acore::StringFormat("Missed: {} yards from the {}.", uint32(_closest),
+                    _closestName) : "Splash! Nothing there.");
+                Land(_from.GetPositionX() + std::cos(_bearing) * _range, _from.GetPositionY() + std::sin(_bearing) * _range,
+                    _from.GetPositionZ(), false);
+                return true;
+            }
+
+            _ship->m_Events.AddEvent(this, _ship->m_Events.CalculateTime(AimStepMs), false);
+            return false;
+        }
+
+    private:
+        void Report(std::string const& text) // to the captain whose ball this is; pirates tell nobody
+        {
+            LOG_INFO("module.seamless", "Ball from {}: range {:.1f}: {}", _ship->GetName(), _range, text);
+            if (Player* captain = CaptainOf(_ship))
+                ChatHandler(captain->GetSession()).SendNotification(text);
+        }
+
+        void Land(float x, float y, float z, bool hit)
+        {
+            SendAround(_ship, Acore::StringFormat("impact\t{:.2f}\t{:.2f}\t{:.2f}\t{}\t{:.3f}\t{:.3f}", x, y, z,
+                hit ? 1 : 0, std::cos(_bearing), std::sin(_bearing)));
+        }
+
+        Creature* _ship;
+        ObjectGuid _gun;
+        Position _from; // under the muzzle, at the waterline
+        float _bearing, _range, _muzzle, _flown = 0.0f;
+        uint32 _damage, _spell;
+        float _margin, _closest = 1e9f;
+        uint64 _start;
+        std::map<ObjectGuid, std::pair<float, float>> _seen;
+        std::string _closestName;
+    };
+
+    // Draws a ball for everyone near and sends it on its way. It starts at gx, gy: the cannon's mouth.
+    void Loose(Creature* ship, Unit* gun, float gx, float gy, float x, float y, float muzzle, uint32 damage, uint32 spell,
+        float margin)
+    {
+        float const dx = x - gx, dy = y - gy;
+        float const range = std::max(AimMinRange, std::min(AimMaxRange, std::sqrt(dx * dx + dy * dy)));
+        float const bearing = std::atan2(dy, dx);
+        Position const from(gx, gy, ship->GetPositionZ(), bearing);
+        SendAround(ship, Acore::StringFormat("ball\t{:.2f}\t{:.2f}\t{:.2f}\t{:.2f}\t{:.2f}\t{:.2f}\t{:.2f}",
+            from.GetPositionX(), from.GetPositionY(), from.GetPositionZ() + muzzle,
+            from.GetPositionX() + std::cos(bearing) * range, from.GetPositionY() + std::sin(bearing) * range,
+            ship->GetPositionZ(), range / AimBallSpeed));
+        ship->m_Events.AddEvent(new AimedBall(ship, gun->GetGUID(), from, bearing, range, muzzle, damage, spell, margin,
+            ship->m_Events.CalculateTime(0)), ship->m_Events.CalculateTime(AimStepMs));
+    }
+
+    void PirateShot(Creature* pirate, float x, float y)
+    {
+        float gx, gy;
+        LivePosition(pirate, gx, gy);
+        // From the guns in the side that faces the mark, not from amidships or over the bow.
+        ShipYaw const* slide = pirate->CustomData.Get<ShipYaw>("SeamlessYaw");
+        float const bow = pirate->GetOrientation() + (slide ? slide->yaw : 0.0f);
+        float const side = std::sin(std::atan2(y - gy, x - gx) - bow) < 0.0f ? -1.0f : 1.0f;
+        float const out = Footprint(pirate->GetEntry()).beam * side;
+        gx -= std::sin(bow) * out;
+        gy += std::cos(bow) * out;
+        Loose(pirate, pirate, gx, gy, x, y, 4.0f, GunDamage(pirate), SPELL_PIRATE_SHOT, 0.0f);
+    }
+
+    // "fire <mount entry> <x> <y> <gun x> <gun y>" (all * 100): the captain at the helm fires one deck cannon at a spot on
+    // the sea. The client says where its cannon is drawn, which the server trusts only close to where it has it.
+    void FireAimed(Player* player, uint32 entry, float x, float y, float gx, float gy)
+    {
+        Creature* ship = SeamlessOwnShip(player);
+
+        if (!ship || !ship->IsAlive() || player->GetVehicleBase() != ship || !ship->GetVehicleKit() || !GunDamage(ship)
+            || entry < FirstCannonEntry || entry >= FirstDeckEntry)
+            return;
+
+        Unit* gun = nullptr;
+        for (auto const& [seatId, seat] : ship->GetVehicleKit()->Seats)
+            if (Unit* mount = ship->GetVehicleKit()->GetPassenger(seatId))
+                if (mount->GetEntry() == entry && mount->IsAlive() && !mount->GetCharmerGUID())
+                    gun = mount;
+
+        if (!gun)
+        {
+            ChatHandler(player->GetSession()).SendNotification("That cannon is not ready.");
+            return;
+        }
+
+        AimGun* state = gun->CustomData.GetDefault<AimGun>("SeamlessAim");
+        uint32 const now = getMSTime();
+
+        if (state->readyAt && getMSTimeDiff(now, state->readyAt) <= AimReloadMs && now != state->readyAt)
+        {
+            ChatHandler(player->GetSession()).SendNotification("Still reloading.");
+            return;
+        }
+
+        if (!(std::hypot(gx - gun->GetPositionX(), gy - gun->GetPositionY()) <= AimGunLag))
+        {
+            LOG_INFO("module.seamless", "Cannon spot refused: {:.1f} yards from the server's",
+                std::hypot(gx - gun->GetPositionX(), gy - gun->GetPositionY()));
+            gx = gun->GetPositionX();
+            gy = gun->GetPositionY();
+        }
+
+        float const dx = x - gx, dy = y - gy;
+        float const range = std::sqrt(dx * dx + dy * dy);
+        LOG_INFO("module.seamless", "Shot: cannon client {:.1f} {:.1f} server {:.1f} {:.1f}, mark {:.1f} {:.1f}",
+            gx, gy, gun->GetPositionX(), gun->GetPositionY(), x, y);
+        float const bearing = std::atan2(dy, dx);
+        float const facing = ship->GetOrientation() + gun->m_movementInfo.transport.pos.GetOrientation();
+
+        if (!(range >= AimMinRange - 2.0f && range <= AimMaxRange + 5.0f)
+            || std::abs(std::remainder(bearing - facing, 2.0f * float(M_PI))) > AimArc + 0.35f) // she may be turning
+        {
+            ChatHandler(player->GetSession()).SendNotification("Your cannon cannot reach there.");
+            LOG_INFO("module.seamless", "Shot refused: range {:.1f}, off the gun by {:.2f} rad", range,
+                std::remainder(bearing - facing, 2.0f * float(M_PI)));
+            return;
+        }
+
+        state->readyAt = now + AimReloadMs;
+        float const muzzle = std::max(1.0f, gun->GetPositionZ() + 1.0f - ship->GetPositionZ());
+        gun->SendPlaySpellVisual(21);
+        CountShot(gun);
+        Loose(ship, gun, gx, gy, x, y, muzzle, uint32(GunDamage(ship) * 1.2f), SPELL_CANNON_SHOT, AimMargin);
+    }
+
     bool NearShipwright(Player* player)
     {
         return player->FindNearestCreature(ShipwrightEntry, ShipwrightRange) != nullptr;
@@ -3015,6 +3500,18 @@ namespace
             return;
         }
 
+        if (cmd == "fire" && args.size() == 6)
+        {
+            auto entry = Acore::StringTo<uint32>(args[1]);
+            auto x = Acore::StringTo<int32>(args[2]);
+            auto y = Acore::StringTo<int32>(args[3]);
+            auto gx = Acore::StringTo<int32>(args[4]);
+            auto gy = Acore::StringTo<int32>(args[5]);
+            if (entry && x && y && gx && gy)
+                FireAimed(player, *entry, *x * 0.01f, *y * 0.01f, *gx * 0.01f, *gy * 0.01f);
+            return;
+        }
+
         if (cmd == "deckhello")
         {
             ++Data(player)->yardSerial;
@@ -3334,6 +3831,15 @@ class spell_seamless_cannon : public SpellScript
             return SPELL_FAILED_NO_VALID_TARGETS;
 
         std::string why;
+
+        // Deck cannons are aimed by hand now; lock-on stays only for a ship's built-in side guns.
+        if (GetSpellInfo()->Id == SPELL_BOW_CHASER && !HasHullGuns(hull->GetEntry()) && SeamlessShips::HasDeckCannon(hull))
+        {
+            if (Player* captain = CaptainOf(hull))
+                ChatHandler(captain->GetSession()).SendNotification("Hold F to aim your cannon, then let go to fire.");
+
+            return SPELL_FAILED_DONT_REPORT;
+        }
 
         if (GetSpellInfo()->Id == SPELL_BOW_CHASER && !FreeMount(hull, GetExplTargetUnit()))
         {

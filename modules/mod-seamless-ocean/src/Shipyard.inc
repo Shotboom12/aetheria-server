@@ -74,8 +74,28 @@ void ApplyShipFit(Player* captain, Creature* ship)
     auto it = HullFits.find(ship->GetEntry());
     d->customFit = it != HullFits.end();
     d->fit = d->customFit ? it->second : DefaultFit(ship);
+
+    // A hull drawn bigger than its art keeps the helm seat of the small one, which is now below her deck. Move it up
+    // with the deck and send it as a fit, so the captain, the wheel and the server all use the same spot.
+    float const scale = HullScale(ship->GetEntry());
+    if (!d->customFit && scale != 1.0f)
+    {
+        Position const grown(d->fit[0] * 0.01f * scale, d->fit[1] * 0.01f * scale, d->fit[2] * 0.01f * scale);
+        if (SeamlessShips::OnDeck(ship->GetEntry(), grown, true))
+        {
+            for (int i = 0; i < 3; ++i)
+                d->fit[i] = int32(std::round(d->fit[i] * scale));
+            d->customFit = true;
+        }
+    }
+
     Position helm = YardPosition(d->fit.data());
-    kit->EnableDeck(SeamlessShips::Walkable, YardPosition(d->fit.data() + 4));
+    // Leaving the helm puts the captain beside the wheel, where the deck allows.
+    Position exit = YardPosition(d->fit.data() + 4);
+    Position const beside(helm.GetPositionX(), helm.GetPositionY() + 1.5f, helm.GetPositionZ() + 0.35f, 0.0f);
+    if (scale != 1.0f && SeamlessShips::OnDeck(ship->GetEntry(), beside, true))
+        exit = beside;
+    kit->EnableDeck(SeamlessShips::Walkable, exit);
     kit->SetDeckHelm(d->customFit ? std::make_optional(helm) : std::nullopt);
     if (Unit* driver = kit->GetPassenger(0))
         if (driver == captain)
@@ -192,7 +212,7 @@ void YardCommand(Player* player, std::vector<std::string_view> const& args)
         }
         else
         {
-            CannonFit fit{arg(4), arg(5), arg(6), arg(7)};
+            CannonFit fit{arg(4), arg(5), arg(6), arg(7), arg(8) >= 30 && arg(8) <= 150 ? arg(8) : 0};
             Position pos = YardPosition(fit.data());
             if (fit[3] < -360 || fit[3] > 360 || !SeamlessShips::OnDeck(hull, pos, true))
             {
@@ -208,8 +228,14 @@ void YardCommand(Player* player, std::vector<std::string_view> const& args)
                 }
 
             guns[slot] = fit;
-            CharacterDatabase.Execute("REPLACE INTO seamless_ship_cannon (guid,hull,slot,x,y,z,yaw) "
-                "VALUES ({},{},{},{},{},{},{})", owner, hull, slot, fit[0], fit[1], fit[2], fit[3]);
+            CharacterDatabase.Execute("REPLACE INTO seamless_ship_cannon (guid,hull,slot,x,y,z,yaw,size) "
+                "VALUES ({},{},{},{},{},{},{},{})", owner, hull, slot, fit[0], fit[1], fit[2], fit[3], fit[4]);
+
+            // The new size shows at once; a new position applies on the next summon.
+            for (auto const& seat : ship->GetVehicleKit()->Seats)
+                if (Unit* mounted = ObjectAccessor::GetUnit(*ship, seat.second.Passenger.Guid))
+                    if (mounted->GetEntry() == FirstCannonEntry + slot - 1)
+                        mounted->SetObjectScale(fit[4] ? fit[4] * 0.01f : CannonSize(hull));
         }
 
         chat.SendNotification("Cannon position saved. Pack and summon the ship to apply it.");
