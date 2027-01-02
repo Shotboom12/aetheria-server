@@ -3812,7 +3812,7 @@ namespace
         if (!hull)
             return;
 
-        float cell = float(std::clamp<uint32>(half, 250, 1600)) * 2.0f / ChartCols;
+        float cell = float(std::clamp<uint32>(half, 250, 3600)) * 2.0f / ChartCols;
         float cx = std::floor(ship->GetPositionX() / cell + 0.5f) * cell;
         float cy = std::floor(ship->GetPositionY() / cell + 0.5f) * cell;
         float level = ship->GetPositionZ();
