@@ -3356,6 +3356,12 @@ class spell_seamless_cannon : public SpellScript
 
     void HandleLaunch(SpellEffIndex /*effIndex*/)
     {
+        // The deck cannon plays its own firing animation, which throws the barrel carriage back: visual kit 21 is
+        // that animation and nothing else (the flash and sound come from the shot's own visual).
+        Unit* caster = GetCaster();
+        if (caster && caster->GetEntry() >= FirstCannonEntry && caster->GetEntry() < FirstDeckEntry)
+            caster->SendPlaySpellVisual(21);
+
         if (GetSpellInfo()->Id != SPELL_CANNON_SHOT && GetSpellInfo()->Id != SPELL_PIRATE_SHOT)
             CountShot(GetCaster());
     }
