@@ -19,6 +19,8 @@
  *   `seamless_ship_stats`. Client and server data: tools/stage_ships.py.
  */
 
+#include "ShipPose.h"
+#include <optional>
 #include "SeamlessShips.h"
 #include "Bag.h"
 #include "CellImpl.h"
@@ -114,7 +116,8 @@ namespace
     constexpr float BroadsideArc = 0.87f;     // radians either side of each beam
     constexpr uint32 PirateRollMs = 60 * IN_MILLISECONDS;
     constexpr uint32 PirateChancePct = 20;
-    constexpr float PirateSpawnDistance = 180.0f;
+    constexpr float PirateSpawnDistance = 430.0f; // past the 400 yards ships are seen from: she sails into view
+    constexpr float PirateQuarryRange = 650.0f;   // how far a new pirate follows the ship she came for
     constexpr uint32 PirateLifeMs = 15 * MINUTE * IN_MILLISECONDS;
     constexpr uint32 PirateIdleMs = 90 * IN_MILLISECONDS;
     // Sea wrecks: derelicts any captain under sail may find and salvage (timber, gold, sometimes doubloons).
@@ -128,7 +131,7 @@ namespace
     constexpr uint32 HoldPageSize = 20;
 
     // ---------------------------------------------------------------------------------------------- upgrades
-    enum Track : uint8 { Plating, Rigging, Cargo, Cannons, Powder, TrackCount };
+    enum Track : uint8 { Plating, Rigging, Cargo, Cannons, Powder, PortBroadside, StarboardBroadside, TrackCount };
 
     struct TrackInfo
     {
@@ -142,11 +145,57 @@ namespace
         { "Rigging",      "+5% speed per rank" },
         { "Cargo Hold",   "+4 hold slots per rank" },
         { "Cannons",      "one cannon mount per rank" },
-        { "Gunpowder",    "+10% cannon damage per rank" }
+        { "Gunpowder",    "+10% cannon damage per rank" },
+        { "Port Broadside",      "fire all left gun holes at once" },
+        { "Starboard Broadside", "fire all right gun holes at once" }
     };
+
+    // A broadside: every gun hole on one side fires at once, straight out. The holes were measured on each model
+    // (yards from its origin: along the keel, out from it, and height), at the size the hull is shown. A ship with
+    // no gun holes is not listed and never fires one, whatever its size has bought.
+    struct BroadsideGuns { uint32 hull; float height; uint8 count; float along[7]; float out[7]; };
+    constexpr BroadsideGuns Broadsides[] =
+    {
+        { 9610007, 7.1f, 3, {   2.4f,  18.0f,  25.9f },                  { 12.2f, 12.2f, 12.8f } },
+        { 9610008, 4.2f, 3, {  -0.4f,   9.0f,  18.5f },                  { 14.8f, 15.0f, 15.2f } },
+        { 9610009, 2.5f, 5, {  -4.7f,  -2.3f,   0.3f,  2.9f,  5.5f },    { 5.7f, 5.8f, 6.0f, 5.9f, 5.9f } },
+        { 9610011, 1.0f, 4, {  -3.6f,  -0.3f,   2.8f,  5.9f },           { 7.9f, 8.0f, 7.8f, 7.7f } },
+        { 9610012, 2.5f, 3, { -10.9f,  -5.7f,  -0.5f },                  { 7.3f, 7.4f, 7.5f } },
+        { 9610071, 1.2f, 5, {  -4.6f,  -0.4f,   3.7f,  7.7f, 11.5f },    { 9.7f, 9.5f, 9.4f, 9.2f, 8.6f } },
+        { 9610077, 7.8f, 7, { -25.4f, -19.6f, -13.7f, -7.9f, -2.0f, 3.8f, 9.6f },
+                            { 11.9f, 13.7f, 13.8f, 14.0f, 13.9f, 13.7f, 13.2f } },
+    };
+
+    BroadsideGuns const* BroadsideOf(uint32 hull)
+    {
+        for (BroadsideGuns const& guns : Broadsides)
+            if (guns.hull == hull)
+                return &guns;
+
+        return nullptr;
+    }
+
+    // Bigger ships carry heavier balls, reload longer and pay more. Each side is bought and reloaded on its own.
+    struct BroadsideTier { uint32 ball; uint32 reloadMs; uint32 money; uint32 timber; uint32 doubloons; };
+
+    BroadsideTier BroadsideFor(uint32 tier)
+    {
+        if (tier >= 5)
+            return { 800, 18000, 5000 * GOLD, 100, 25 };
+
+        if (tier == 4)
+            return { 800, 15000, 1500 * GOLD, 40, 10 };
+
+        return { 300, 12000, 500 * GOLD, 10, 0 };
+    }
+
+    constexpr float BroadsideReach = 90.0f;
 
     uint8 MaxRank(HullTier const& tier, uint8 track)
     {
+        if (track == PortBroadside || track == StarboardBroadside)
+            return tier.tier >= 3 ? 1 : 0;
+
         return track == Cannons ? tier.cannons : (track == Powder && !tier.bowDamage ? 0 : tier.maxRank);
     }
 
@@ -161,6 +210,15 @@ namespace
     {
         uint32 base = std::max<uint32>(tier.cost / 10, 25 * GOLD);
         return { base * rank, 5u * tier.tier * rank, rank >= 3 ? 5u * rank : 0u };
+    }
+
+    Cost TrackCost(HullTier const& tier, uint8 track, uint8 rank)
+    {
+        if (track != PortBroadside && track != StarboardBroadside)
+            return UpgradeCost(tier, rank);
+
+        BroadsideTier const side = BroadsideFor(tier.tier);
+        return { side.money, side.timber, side.doubloons };
     }
 
     // ---------------------------------------------------------------------------------------------- achievements
@@ -278,6 +336,8 @@ namespace
         uint32 fitRevision = 0;
         std::map<uint32, std::pair<std::string, uint32>> names;
         uint32 renameMs = 0;
+        uint32 broadsideReady[2] = {}; // getMSTime when port and starboard are loaded again
+        ShipPose::Pose pose;           // where the captain's client last said the ship was, sent with a broadside
         uint32 boardMs = 0;
         bool beacon = false;
         uint32 yardSerial = 0;
@@ -411,7 +471,8 @@ namespace
     // ---------------------------------------------------------------------------------------------- achievements
     void Grant(Player* player, uint32 id)
     {
-        if (player->HasAchieved(id))
+        // A game master in GM mode cannot earn one, and asking says so in chat every time: wait for GM off.
+        if (player->IsGameMaster() || player->HasAchieved(id))
             return;
 
         if (AchievementEntry const* entry = sAchievementStore.LookupEntry(id))
@@ -447,7 +508,7 @@ namespace
 
             bool all = true;
 
-            for (uint8 t = 0; t < TrackCount; ++t)
+            for (uint8 t = 0; t < PortBroadside; ++t) // the broadsides count toward no refit award
             {
                 if (ranks[t])
                     Grant(player, ACH_FIRST_UPGRADE);
@@ -1657,6 +1718,7 @@ namespace
     constexpr float PirateCreep = 1.5f;         // yards a second: the slowest they are sent
     // A pirate's guns are in her sides: she must bring a side to bear, then takes a moment to lay them. She aims where
     // her prey was heading when she began, so a turn made in that moment throws the shot off.
+    constexpr uint32 KulTiranSloopDisplay = 3630010;
     constexpr float PirateGunArc = 0.79f;       // radians either side of each beam, like a player's cannon
     constexpr uint32 PirateAimMs = 1500;        // from picking the spot to firing
     // Seconds from amidships to hard over: this over the hull's turn rate, so a big ship is slow to start and stop.
@@ -1665,7 +1727,11 @@ namespace
 
     struct npc_seamless_pirateAI : public ScriptedAI
     {
-        explicit npc_seamless_pirateAI(Creature* creature) : ScriptedAI(creature) { }
+        explicit npc_seamless_pirateAI(Creature* creature) : ScriptedAI(creature)
+        {
+            // Sails are seen from 400 yards, not the 100 everything else is. Only sight: she hunts no farther.
+            creature->SetVisibilityDistanceOverride(VisibilityDistanceType::Gigantic);
+        }
 
         std::set<ObjectGuid> crews; // players who hit it
         ObjectGuid target;
@@ -1705,6 +1771,12 @@ namespace
             me->SetWaterWalking(true);
             me->SetRegeneratingHealth(false);
             me->SetReactState(REACT_PASSIVE);
+            // The Blackwater Sloop's own art is a plain grey stand-in: she wears the Kul Tiran sloop her hull is built on.
+            if (me->GetEntry() == PirateSloopEntry)
+            {
+                me->SetDisplayId(KulTiranSloopDisplay);
+                me->SetNativeDisplayId(KulTiranSloopDisplay);
+            }
             me->SetObjectScale(HullScale(SailPlan(me->GetEntry()).modelHull));
             uint32 health = SailPlan(me->GetEntry()).health;
             me->SetCreateHealth(health);
@@ -1742,9 +1814,26 @@ namespace
             return owner && (HasHullGuns(ship->GetEntry()) || Rank(Data(owner), tier->tier, Cannons));
         }
 
+        ObjectGuid quarry; // the ship she was sent after, until she has closed to her ordinary hunting range
+
         // The nearest eligible player hull within 210 yards, preferring the current target.
         Creature* FindTarget()
         {
+            if (!quarry.IsEmpty())
+            {
+                Creature* wanted = ObjectAccessor::GetCreature(*me, quarry);
+                if (wanted && Eligible(wanted) && me->IsWithinDist2d(wanted, PirateQuarryRange))
+                {
+                    if (!me->IsWithinDist2d(wanted, 200.0f))
+                    {
+                        target = quarry;
+                        return wanted;
+                    }
+                    target = quarry; // close enough: from here she hunts as any pirate does
+                }
+                quarry = ObjectGuid::Empty;
+            }
+
             if (Creature* current = ObjectAccessor::GetCreature(*me, target))
                 if (Eligible(current) && me->IsWithinDist2d(current, 210.0f))
                     return current;
@@ -2058,20 +2147,50 @@ namespace
 
         std::list<Creature*> pirates;
         for (uint32 entry = PirateSloopEntry; entry <= LastPirateEntry && pirates.empty(); ++entry)
-            ship->GetCreatureListWithEntryInGrid(pirates, entry, 400.0f);
+            ship->GetCreatureListWithEntryInGrid(pirates, entry, PirateQuarryRange);
 
         if (!pirates.empty())
             return;
 
-        Position pos(ship->GetPositionX() + PirateSpawnDistance * std::cos(ship->GetOrientation()),
-            ship->GetPositionY() + PirateSpawnDistance * std::sin(ship->GetOrientation()), ship->GetPositionZ());
-        LiquidData liquid = ship->GetMap()->GetLiquidData(ship->GetPhaseMask(), pos.GetPositionX(),
-            pos.GetPositionY(), ship->GetPositionZ() + 2.0f, 2.0f, MAP_LIQUID_TYPE_WATER | MAP_LIQUID_TYPE_OCEAN);
+        // Out of everyone's sight, ahead if the water allows, else round to the sides and astern, and only where
+        // open water leads from there to the ship.
+        auto deep = [ship](float x, float y, float& level)
+        {
+            LiquidData liquid = ship->GetMap()->GetLiquidData(ship->GetPhaseMask(), x, y, ship->GetPositionZ() + 2.0f,
+                2.0f, MAP_LIQUID_TYPE_WATER | MAP_LIQUID_TYPE_OCEAN);
+            level = liquid.Level;
+            return liquid.Status != LIQUID_MAP_NO_WATER && liquid.Level - liquid.DepthLevel >= 8.0f;
+        };
+        Position pos;
+        bool found = false;
+        for (float turn : { 0.0f, 0.5f, -0.5f, 1.0f, -1.0f, 1.6f, -1.6f, 2.3f, -2.3f, float(M_PI) })
+        {
+            float const way = ship->GetOrientation() + turn, dx = std::cos(way), dy = std::sin(way);
+            pos.Relocate(ship->GetPositionX() + PirateSpawnDistance * dx, ship->GetPositionY() + PirateSpawnDistance * dy,
+                ship->GetPositionZ());
+            if (!pos.IsPositionValid())
+                continue;
 
-        if (liquid.Status == LIQUID_MAP_NO_WATER || liquid.Level - liquid.DepthLevel < 8.0f)
+            float level = 0.0f, surface = 0.0f;
+            found = deep(pos.GetPositionX(), pos.GetPositionY(), surface);
+            for (float run = 30.0f; found && run < PirateSpawnDistance; run += 30.0f)
+                found = deep(ship->GetPositionX() + run * dx, ship->GetPositionY() + run * dy, level);
+
+            for (auto const& ref : ship->GetMap()->GetPlayers())
+                if (Player* other = ref.GetSource(); found && other && other->IsWithinDist2d(pos.GetPositionX(),
+                    pos.GetPositionY(), 405.0f))
+                    found = false; // someone would watch her appear
+
+            if (found)
+            {
+                pos.m_positionZ = surface;
+                break;
+            }
+        }
+
+        if (!found)
             return;
 
-        pos.m_positionZ = liquid.Level;
         pos.SetOrientation(pos.GetAngle(ship->GetPositionX(), ship->GetPositionY()));
         uint32 entry = ChoosePirate(tier->tier, urand(0, 99));
 
@@ -2085,6 +2204,8 @@ namespace
             }
 
             pirate->SetLevel(captain->GetLevel());
+            if (auto* hunter = dynamic_cast<npc_seamless_pirateAI*>(pirate->AI()))
+                hunter->quarry = ship->GetGUID();
             ChatHandler(captain->GetSession()).PSendSysMessage("Sails on the horizon: a {} bears down on you!",
                 pirate->GetName());
         }
@@ -2102,6 +2223,50 @@ namespace SeamlessShips
     bool UnderFire(Creature* ship)
     {
         return RecentlyHit(ship);
+    }
+
+    void HullSize(uint32 entry, float& draft, float& halfBeam, float& bow)
+    {
+        if (Hull const* hull = FindHull(entry))
+            draft = hull->draft;
+
+        WaterHull shape = Footprint(entry);
+        halfBeam = shape.beam;
+        bow = shape.bow;
+    }
+
+    void SetSails(Creature* ship, uint32 stage)
+    {
+        ship->CastSpell(ship, stage == 0 ? SPELL_FURL_SAILS : stage == 1 ? 962002 : SPELL_FULL_SAIL, true);
+    }
+
+    void CourseState(Player* player, std::vector<Position> const& route)
+    {
+        if (route.empty())
+        {
+            UiSend(player, "course\t0");
+            return;
+        }
+
+        UiSend(player, Acore::StringFormat("course\t1\t{}\t{}", int32(route.back().GetPositionX() * 10),
+            int32(route.back().GetPositionY() * 10)));
+        // The way there, thinned to what one message holds.
+        size_t const step = std::max<size_t>(1, (route.size() + 13) / 14);
+        std::string line = "route";
+        for (size_t i = step; i < route.size(); i += step)
+            line += Acore::StringFormat("\t{},{}", int32(route[i].GetPositionX()), int32(route[i].GetPositionY()));
+        line += Acore::StringFormat("\t{},{}", int32(route.back().GetPositionX()), int32(route.back().GetPositionY()));
+        UiSend(player, line);
+
+        // Every turn of it, for the autopilot that sails it: "path first total x,y ...", fourteen to a message.
+        size_t const first = route.size() > 1 ? 1 : 0; // the first point is where she lies now
+        for (size_t i = first; i < route.size(); i += 14)
+        {
+            std::string part = Acore::StringFormat("path\t{}\t{}", i - first, route.size() - first);
+            for (size_t k = i; k < std::min(route.size(), i + 14); ++k)
+                part += Acore::StringFormat("\t{},{}", int32(route[k].GetPositionX()), int32(route[k].GetPositionY()));
+            UiSend(player, part);
+        }
     }
 
     struct DeckMesh
@@ -2198,6 +2363,11 @@ namespace SeamlessShips
 
     void PrepareDeck(Player* captain, Creature* ship)
     {
+        // The old Broadside spell hit by itself: ships no longer carry it. Guns are aimed (F) or fired by side.
+        for (uint32& spell : ship->m_spells)
+            if (spell == SPELL_BROADSIDE)
+                spell = 0;
+
         if (FindHull(ship->GetEntry()) && ship->GetVehicleKit())
         {
             auto* rules = ship->CustomData.GetDefault<VehicleRules>("VehicleRules");
@@ -2232,6 +2402,7 @@ namespace SeamlessShips
             return;
 
         ship->SetObjectScale(HullScale(ship->GetEntry()));
+        ship->SetVisibilityDistanceOverride(VisibilityDistanceType::Gigantic); // seen from afar, like the pirates
         for (auto& [slot, gun] : Data(captain)->guns[ship->GetEntry()])
             GrowSavedSpot(ship->GetEntry(), gun.data());
         for (auto& [slot, piece] : Data(captain)->pieces[ship->GetEntry()])
@@ -2552,7 +2723,7 @@ public:
 
         uint8 rank = Rank(d, tierId, track);
 
-        if (rank >= MaxRank(*tier, track) || !PayCost(player, UpgradeCost(*tier, rank + 1)))
+        if (rank >= MaxRank(*tier, track) || !PayCost(player, TrackCost(*tier, track, rank + 1)))
             return;
 
         d->upgrades[tierId][track] = rank + 1;
@@ -2593,7 +2764,7 @@ namespace
                 continue;
             }
 
-            Cost cost = UpgradeCost(*tier, rank + 1);
+            Cost cost = TrackCost(*tier, track, rank + 1);
             AddGossipItemFor(player, GOSSIP_ICON_TRAINER, Acore::StringFormat("{} {}/{} ({}): {}", Tracks[track].name,
                 rank, max, Tracks[track].effect, CostText(cost)), GOSSIP_SENDER_MAIN,
                 npc_seamless_shipwright::ACTION_BUY_UPGRADE + tierId * 10 + track,
@@ -2954,13 +3125,21 @@ namespace
         return along >= hull.stern - margin && along <= hull.bow + margin && std::abs(across) <= hull.beam + margin;
     }
 
+    // The balls of one broadside, counted together so the captain hears once how many landed.
+    struct Volley
+    {
+        uint8 guns = 0, flying = 0, hits = 0;
+        uint32 damage = 0;
+        std::string struck; // the name of the last thing hit
+    };
+
     class AimedBall : public BasicEvent
     {
     public:
         AimedBall(Creature* ship, ObjectGuid gun, Position const& from, float bearing, float range, float muzzle,
-            uint32 damage, uint32 spell, float margin, uint64 start)
+            uint32 damage, uint32 spell, float margin, uint64 start, std::shared_ptr<Volley> volley)
             : _ship(ship), _gun(gun), _from(from), _bearing(bearing), _range(range), _muzzle(muzzle), _damage(damage),
-              _spell(spell), _margin(margin), _start(start) { }
+              _spell(spell), _margin(margin), _start(start), _volley(std::move(volley)) { }
 
         bool Execute(uint64 time, uint32 /*diff*/) override
         {
@@ -3016,7 +3195,11 @@ namespace
 
                     if (Unit* victim = ShotVictim(gun, unit))
                     {
-                        Report(Acore::StringFormat("Hit! {} takes {} damage.", victim->GetName(), _damage));
+                        if (_volley)
+                            Count(victim);
+                        else
+                            Report(Acore::StringFormat("Hit! {} takes {} damage.", victim->GetName(), _damage));
+
                         Hit(gun, victim, _damage, sSpellMgr->GetSpellInfo(_spell));
                         Land(x, y, _from.GetPositionZ() + height, true);
                         return true;
@@ -3042,8 +3225,11 @@ namespace
 
             if (_flown >= _range)
             {
-                Report(_closest < 80.0f ? Acore::StringFormat("Missed: {} yards from the {}.", uint32(_closest),
-                    _closestName) : "Splash! Nothing there.");
+                if (_volley)
+                    Count(nullptr);
+                else
+                    Report(_closest < 80.0f ? Acore::StringFormat("Missed: {} yards from the {}.", uint32(_closest),
+                        _closestName) : "Splash! Nothing there.");
                 Land(_from.GetPositionX() + std::cos(_bearing) * _range, _from.GetPositionY() + std::sin(_bearing) * _range,
                     _from.GetPositionZ(), false);
                 return true;
@@ -3061,6 +3247,24 @@ namespace
                 ChatHandler(captain->GetSession()).SendNotification(text);
         }
 
+        // One ball of a broadside is done: it struck `victim`, or nothing. The last one down reports for all.
+        void Count(Unit* victim)
+        {
+            if (victim)
+            {
+                ++_volley->hits;
+                _volley->damage += _damage;
+                _volley->struck = victim->GetName();
+            }
+
+            if (--_volley->flying)
+                return;
+
+            Report(_volley->hits ? Acore::StringFormat("{} of {} hit! {} takes {} damage.", _volley->hits,
+                _volley->guns, _volley->struck, _volley->damage)
+                : Acore::StringFormat("0 of {} hit.", _volley->guns));
+        }
+
         void Land(float x, float y, float z, bool hit)
         {
             SendAround(_ship, Acore::StringFormat("impact\t{:.2f}\t{:.2f}\t{:.2f}\t{}\t{:.3f}\t{:.3f}", x, y, z,
@@ -3076,23 +3280,75 @@ namespace
         uint64 _start;
         std::map<ObjectGuid, std::pair<float, float>> _seen;
         std::string _closestName;
+        std::shared_ptr<Volley> _volley;
     };
+
+    // A gun hole in hull yards: ahead of amidships, and to the left of the keel.
+    struct Hole { float along, left; };
 
     // Draws a ball for everyone near and sends it on its way. It starts at gx, gy: the cannon's mouth.
     void Loose(Creature* ship, Unit* gun, float gx, float gy, float x, float y, float muzzle, uint32 damage, uint32 spell,
-        float margin)
+        float margin, std::shared_ptr<Volley> volley = nullptr, std::optional<Hole> hole = std::nullopt)
     {
         float const dx = x - gx, dy = y - gy;
         float const range = std::max(AimMinRange, std::min(AimMaxRange, std::sqrt(dx * dx + dy * dy)));
         float const bearing = std::atan2(dy, dx);
         Position const from(gx, gy, ship->GetPositionZ(), bearing);
-        SendAround(ship, Acore::StringFormat("ball\t{:.2f}\t{:.2f}\t{:.2f}\t{:.2f}\t{:.2f}\t{:.2f}\t{:.2f}",
+        // The last field says the ball leaves a gun hole in the hull, so it is drawn from there and not from a deck cannon.
+        std::string line = Acore::StringFormat("ball\t{:.2f}\t{:.2f}\t{:.2f}\t{:.2f}\t{:.2f}\t{:.2f}\t{:.2f}\t{}",
             from.GetPositionX(), from.GetPositionY(), from.GetPositionZ() + muzzle,
             from.GetPositionX() + std::cos(bearing) * range, from.GetPositionY() + std::sin(bearing) * range,
-            ship->GetPositionZ(), range / AimBallSpeed));
+            ship->GetPositionZ(), range / AimBallSpeed, volley ? 1 : 0);
+        // Which hole it leaves, so every client can draw it leaving the hull where that client has her.
+        if (hole)
+            line += Acore::StringFormat("\t{:x}\t{:.2f}\t{:.2f}", ship->GetGUID().GetRawValue(), hole->along, hole->left);
+        SendAround(ship, line);
         ship->m_Events.AddEvent(new AimedBall(ship, gun->GetGUID(), from, bearing, range, muzzle, damage, spell, margin,
-            ship->m_Events.CalculateTime(0)), ship->m_Events.CalculateTime(AimStepMs));
+            ship->m_Events.CalculateTime(0), std::move(volley)), ship->m_Events.CalculateTime(AimStepMs));
     }
+
+    // One gun of a broadside, going off a moment after the one before it, from wherever the ship is by then.
+    class BroadsideShot : public BasicEvent
+    {
+    public:
+        BroadsideShot(Creature* ship, float along, float out, float height, float side, uint32 damage,
+            std::shared_ptr<Volley> volley, std::optional<ShipPose::Pose> pose)
+            : _ship(ship), _along(along), _out(out), _height(height), _side(side), _damage(damage),
+              _volley(std::move(volley)), _pose(pose) { }
+
+        bool Execute(uint64 /*time*/, uint32 /*diff*/) override
+        {
+            if (!_ship->IsAlive()) // sunk partway down her side
+                return true;
+
+            float sx, sy;
+            LivePosition(_ship, sx, sy);
+            ShipYaw const* slide = _ship->CustomData.Get<ShipYaw>("SeamlessYaw");
+            float bow = _ship->GetOrientation() + (slide ? slide->yaw : 0.0f);
+            if (_pose) // the captain's ship as their client has it, carried on to this gun's moment
+            {
+                ShipPose::Pose const now = ShipPose::Ahead(*_pose, getMSTimeDiff(_pose->at, getMSTime()));
+                sx = now.x;
+                sy = now.y;
+                bow = now.facing;
+            }
+
+            float const straight = bow + _side * 0.5f * float(M_PI);
+            float const aim = straight + frand(-0.025f, 0.025f); // no two guns lie exactly alike
+            float const gx = sx + std::cos(bow) * _along + std::cos(straight) * _out;
+            float const gy = sy + std::sin(bow) * _along + std::sin(straight) * _out;
+            Loose(_ship, _ship, gx, gy, gx + std::cos(aim) * BroadsideReach, gy + std::sin(aim) * BroadsideReach,
+                _height, _damage, SPELL_CANNON_SHOT, AimMargin, _volley, Hole{ _along, _side * _out });
+            return true;
+        }
+
+    private:
+        Creature* _ship;
+        float _along, _out, _height, _side; // side: +1 port (left), -1 starboard
+        uint32 _damage;
+        std::shared_ptr<Volley> _volley;
+        std::optional<ShipPose::Pose> _pose;
+    };
 
     void PirateShot(Creature* pirate, float x, float y)
     {
@@ -3105,7 +3361,7 @@ namespace
         float const out = Footprint(pirate->GetEntry()).beam * side;
         gx -= std::sin(bow) * out;
         gy += std::cos(bow) * out;
-        Loose(pirate, pirate, gx, gy, x, y, 4.0f, GunDamage(pirate), SPELL_PIRATE_SHOT, 0.0f);
+        Loose(pirate, pirate, gx, gy, x, y, 4.0f, GunDamage(pirate), SPELL_PIRATE_SHOT, 0.0f, nullptr, Hole{ 0.0f, out });
     }
 
     // "fire <mount entry> <x> <y> <gun x> <gun y>" (all * 100): the captain at the helm fires one deck cannon at a spot on
@@ -3164,10 +3420,62 @@ namespace
         }
 
         state->readyAt = now + AimReloadMs;
+        UiSend(player, Acore::StringFormat("gunload\t{}\t{}", entry, AimReloadMs / 1000)); // for the Fire button
         float const muzzle = std::max(1.0f, gun->GetPositionZ() + 1.0f - ship->GetPositionZ());
         gun->SendPlaySpellVisual(21);
         CountShot(gun);
         Loose(ship, gun, gx, gy, x, y, muzzle, uint32(GunDamage(ship) * 1.2f), SPELL_CANNON_SHOT, AimMargin);
+    }
+
+    // "barrage <0 port | 1 starboard>": the captain at the helm fires that side's gun holes together.
+    void FireBarrage(Player* player, uint8 side)
+    {
+        Creature* ship = SeamlessOwnShip(player);
+
+        if (side > 1 || !ship || !ship->IsAlive() || player->GetVehicleBase() != ship)
+            return;
+
+        BroadsideGuns const* guns = BroadsideOf(ship->GetEntry());
+        HullTier const* tier = TierOf(ship);
+        ShipData* d = Data(player);
+
+        if (!guns || !tier || !Rank(d, tier->tier, side ? StarboardBroadside : PortBroadside))
+            return;
+
+        BroadsideTier const stats = BroadsideFor(tier->tier);
+        uint32 const now = getMSTime();
+
+        if (d->broadsideReady[side] > now && d->broadsideReady[side] - now <= stats.reloadMs)
+        {
+            ChatHandler(player->GetSession()).SendNotification("Still reloading.");
+            return;
+        }
+
+        d->broadsideReady[side] = now + stats.reloadMs;
+
+        uint32 const damage = uint32(stats.ball * PowderBonus(ship));
+        auto volley = std::make_shared<Volley>();
+        volley->guns = volley->flying = guns->count;
+
+        std::optional<ShipPose::Pose> pose;
+        float sx, sy;
+        LivePosition(ship, sx, sy);
+        uint32 const age = getMSTimeDiff(d->pose.at, now);
+        if (ShipPose::Believable(d->pose, sx, sy, ship->GetOrientation(), age))
+            pose = d->pose;
+        LOG_INFO("module.seamless", "Barrage: ship client {:.1f} {:.1f} bow {:.2f} server {:.1f} {:.1f} bow {:.2f}, {}",
+            d->pose.x, d->pose.y, d->pose.facing, sx, sy, ship->GetOrientation(),
+            pose ? "client's used" : "server's used");
+
+        // Down the side one after another, each ball with its own flight and hit check.
+        for (uint8 i = 0; i < guns->count; ++i)
+        {
+            CountShot(ship);
+            ship->m_Events.AddEvent(new BroadsideShot(ship, guns->along[i], guns->out[i], guns->height,
+                side ? -1.0f : 1.0f, damage, volley, pose), ship->m_Events.CalculateTime(1 + i * 110 + urand(0, 60)));
+        }
+
+        UiSend(player, Acore::StringFormat("barrage\t{}\t{}", side, stats.reloadMs / 1000));
     }
 
     bool NearShipwright(Player* player)
@@ -3257,7 +3565,7 @@ namespace
             {
                 uint8 rank = Rank(d, tier.tier, t);
                 uint8 max = MaxRank(tier, t);
-                Cost next = rank < max ? UpgradeCost(tier, rank + 1) : Cost{ 0, 0, 0 };
+                Cost next = rank < max ? TrackCost(tier, t, rank + 1) : Cost{ 0, 0, 0 };
                 UiSend(player, Acore::StringFormat("up\t{}\t{}\t{}\t{}\t{}\t{}\t{}", tier.tier, t, rank, max,
                     next.money, next.timber, next.doubloons));
             }
@@ -3280,6 +3588,11 @@ namespace
                 ship->IsAlive() ? ship->GetHealth() : 0, ship->GetMaxHealth(), uint32(aboard.size()), seats, cannons,
                 RecentlyHit(ship) ? 1 : 0, ReachableShip(player) ? 1 : 0, SeamlessAutopilot(player) ? 1 : 0,
                 ship->GetCharmerGUID() == player->GetGUID() ? 1 : 0));
+
+            HullTier const* own = TierOf(ship);
+            bool const holes = own && BroadsideOf(ship->GetEntry());
+            UiSend(player, Acore::StringFormat("sides\t{}\t{}", holes && Rank(d, own->tier, PortBroadside) ? 1 : 0,
+                holes && Rank(d, own->tier, StarboardBroadside) ? 1 : 0));
         }
 
         std::vector<HoldItem> items = HoldContents(player);
@@ -3473,6 +3786,79 @@ namespace
         return true;
     }
 
+
+
+    // The helm's sea chart: a north-up grid of what lies round the ship, sent row by row. 'd' deep, 's' too shallow
+    // for this hull, 'l' low land, 'L' high land, 'u' nothing known on this map.
+    constexpr int ChartCols = 48;
+    constexpr int ChartRows = 24;
+    constexpr uint32 ChartGapMs = 700;
+
+    struct ChartClock final : DataMap::Base
+    {
+        uint32 next = 0;
+    };
+
+    void SendChart(Player* player, uint32 half)
+    {
+        uint32 now = GameTime::GetGameTimeMS().count();
+        ChartClock* clock = player->CustomData.GetDefault<ChartClock>("SeamlessChart");
+        if (now < clock->next)
+            return;
+
+        clock->next = now + ChartGapMs;
+        Unit* ship = player->GetVehicleBase();
+        Hull const* hull = ship ? FindHull(ship->GetEntry()) : nullptr;
+        if (!hull)
+            return;
+
+        float cell = float(std::clamp<uint32>(half, 250, 1600)) * 2.0f / ChartCols;
+        float cx = std::floor(ship->GetPositionX() / cell + 0.5f) * cell;
+        float cy = std::floor(ship->GetPositionY() / cell + 0.5f) * cell;
+        float level = ship->GetPositionZ();
+        Map* map = ship->GetMap();
+        for (int row = 0; row < ChartRows; ++row)
+        {
+            std::string cells(ChartCols, 'u');
+            float x = cx + (ChartRows * 0.5f - row - 0.5f) * cell; // north is +x and the top row
+            for (int col = 0; col < ChartCols; ++col)
+            {
+                float y = cy + (ChartCols * 0.5f - col - 0.5f) * cell; // west is +y and the left column
+                if (!Acore::IsValidMapCoord(x, y))
+                    continue;
+
+                float ground = map->GetGridHeight(x, y);
+                if (ground > level + 0.5f)
+                {
+                    cells[col] = ground < level + 8.0f ? 'l' : 'L';
+                    continue;
+                }
+
+                LiquidData liquid = map->GetLiquidData(ship->GetPhaseMask(), x, y, level + 2.0f, 2.0f,
+                    MAP_LIQUID_TYPE_WATER | MAP_LIQUID_TYPE_OCEAN);
+                if (liquid.Status == LIQUID_MAP_NO_WATER)
+                    cells[col] = ground <= INVALID_HEIGHT ? 'u' : 'l';
+                else if (std::abs(liquid.Level - level) > 3.0f)
+                    cells[col] = 'l';
+                else
+                    cells[col] = liquid.Level - liquid.DepthLevel < hull->draft ? 's' : 'd';
+            }
+
+            UiSend(player, Acore::StringFormat("chart\t{}\t{}\t{}\t{}\t{}\t{}", ship->GetMapId(), int32(cx * 10),
+                int32(cy * 10), int32(cell * 10), row, cells));
+        }
+    }
+
+    // Where the ship is and which way she points, for the chart's marker.
+    void SendChartPosition(Player* player)
+    {
+        if (Unit* ship = player->GetVehicleBase())
+            if (FindHull(ship->GetEntry()))
+                UiSend(player, Acore::StringFormat("chartpos\t{}\t{}\t{}\t{}", ship->GetMapId(),
+                    int32(ship->GetPositionX() * 10), int32(ship->GetPositionY() * 10),
+                    int32(ship->GetOrientation() * 1000)));
+    }
+
     void UiCommand(Player* player, std::vector<std::string_view> const& args)
     {
         ChatHandler chat(player->GetSession());
@@ -3497,6 +3883,57 @@ namespace
         if (cmd == "yard")
         {
             YardCommand(player, args);
+            return;
+        }
+
+        if (cmd == "chart" && args.size() == 2)
+        {
+            SendChart(player, Acore::StringTo<uint32>(args[1]).value_or(500));
+            return;
+        }
+        if (cmd == "course" && args.size() == 3)
+        {
+            auto x = Acore::StringTo<int32>(args[1]);
+            auto y = Acore::StringTo<int32>(args[2]);
+            if (x && y)
+                SeamlessPlotTo(player, *x * 0.1f, *y * 0.1f);
+            return;
+        }
+        if (cmd == "sail" && args.size() == 2)
+        {
+            if (Creature* ship = SeamlessDrivenShip(player))
+                if (FindHull(ship->GetEntry()) && !SeamlessAutopilot(player))
+                    SeamlessShips::SetSails(ship, Acore::StringTo<uint32>(args[1]).value_or(0));
+            return;
+        }
+        if (cmd == "courseoff")
+        {
+            SeamlessEndRoute(player);
+            return;
+        }
+        if (cmd == "chartpos")
+        {
+            SendChartPosition(player);
+            return;
+        }
+
+        if (cmd == "pose" && args.size() == 7)
+        {
+            int32 v[6];
+            for (int i = 0; i < 6; ++i)
+                if (auto n = Acore::StringTo<int32>(args[i + 1]))
+                    v[i] = *n;
+                else
+                    return;
+
+            ShipPose::Pose& pose = Data(player)->pose;
+            pose = { v[0] * 0.01f, v[1] * 0.01f, v[2] * 0.001f, v[3] * 0.01f, v[4] * 0.01f, v[5] * 0.001f, getMSTime() };
+            return;
+        }
+
+        if (cmd == "barrage" && args.size() == 2)
+        {
+            FireBarrage(player, uint8(Acore::StringTo<uint8>(args[1]).value_or(2)));
             return;
         }
 

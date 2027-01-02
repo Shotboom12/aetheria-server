@@ -7,6 +7,7 @@
 #ifndef SEAMLESS_SHIPS_H
 #define SEAMLESS_SHIPS_H
 
+#include <vector>
 #include "Define.h"
 #include "SharedDefines.h"
 #include <algorithm>
@@ -175,6 +176,8 @@ void SeamlessRestoreShip(Player* player, uint32 entry, uint32 mapId, uint32 phas
 bool SeamlessAutopilot(Player* player);
 bool SeamlessSetCourse(Player* player);
 bool SeamlessTakeHelm(Player* player);
+void SeamlessPlotTo(Player* player, float x, float y); // autopilot to a spot on the chart
+void SeamlessEndRoute(Player* player);                  // the captain takes over
 bool SeamlessSpawnShip(Player* player, Position const& pos, uint32 entry);
 // On a border tile the sea on the far side lies ahead, also where this map has no terrain for it.
 bool SeamlessBorderTile(uint32 mapId, float x, float y);
@@ -185,6 +188,10 @@ uint32 SeamlessShipCounter(Player* player); // the fixed GUID counter of the pla
 namespace SeamlessShips
 {
     bool ClearRoute(Creature* ship, Position& end);
+    void HullSize(uint32 entry, float& draft, float& halfBeam, float& bow);
+    // Tells the captain's chart the course being sailed; an empty one clears it.
+    void SetSails(Creature* ship, uint32 stage); // 0 furled, 1 half, 2 full
+    void CourseState(Player* player, std::vector<Position> const& route);
     bool UnderFire(Creature* ship);
     void PrepareDeck(Player* captain, Creature* ship);
     uint32 ResizeCannons(Player* captain, float size);

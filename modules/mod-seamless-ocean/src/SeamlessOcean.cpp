@@ -38,6 +38,7 @@
 #include <functional>
 #include <iterator>
 #include <mutex>
+#include <queue>
 #include <set>
 #include <unordered_map>
 
@@ -225,6 +226,8 @@ namespace
         float heading = 0.0f;
         Position destination;
         bool underway = false;
+        bool routing = false; // sailing a chart course with the captain at the wheel
+        Position routeEnd;
     };
 
     BoundaryState* GetState(Player* player)
@@ -275,6 +278,7 @@ namespace
 
         state->cruiseSpeed = 0.0f;
         state->underway = false;
+        state->routing = false;
         if (!state->ship)
             return;
 
@@ -388,8 +392,19 @@ namespace
         return x >= b.minX && x <= b.maxX && y >= b.minY && y <= b.maxY ? &b : nullptr;
     }
 
-    void StopCourse(Creature* ship, BoundaryState* state)
+    // "furl" is off when the captain takes the wheel back: she keeps her sails and her way.
+    void StopCourse(Creature* ship, BoundaryState* state, bool furl = true)
     {
+        if (state->routing)
+        {
+            state->routing = false;
+            if (furl && ship->IsAlive())
+                SeamlessShips::SetSails(ship, 0);
+            if (Unit* captain = ship->GetCharmer())
+                if (Player* player = captain->ToPlayer())
+                    SeamlessShips::CourseState(player, {});
+        }
+
         if (state->underway)
         {
             ship->GetMotionMaster()->Clear();
@@ -419,6 +434,8 @@ namespace
 
         return SeamlessShips::ClearRoute(ship, end);
     }
+
+#include "SeamlessRoute.inc"
 
     void LeaveDeck(Player* player)
     {
@@ -605,7 +622,43 @@ Creature* SeamlessDrivenShip(Player* player)
 
 bool SeamlessAutopilot(Player* player)
 {
-    return GetState(player)->cruiseSpeed > 0.0f;
+    return GetState(player)->cruiseSpeed > 0.0f || GetState(player)->routing;
+}
+
+void SeamlessPlotTo(Player* player, float x, float y)
+{
+    Creature* ship = DrivenShip(player);
+    BoundaryState* state = GetState(player);
+    ChatHandler chat(player->GetSession());
+    if (!ship || ship->GetGUID() != state->ship)
+        return chat.SendNotification("Take the helm of your own ship first.");
+
+    StopCourse(ship, state);
+    if (SeamlessShips::UnderFire(ship))
+        return chat.SendNotification("Not while you are under fire.");
+
+    std::string why;
+    std::vector<Position> route = FindRoute(ship, x, y, why);
+    if (route.size() < 2)
+        return chat.SendNotification("{}", why);
+
+    // The captain's client sails it, so she keeps all her weight. The server watches over her (RouteTick).
+    SeamlessShips::SetSails(ship, 2);
+    state->routing = true;
+    state->routeEnd = route.back();
+    SeamlessShips::CourseState(player, route);
+}
+
+void SeamlessEndRoute(Player* player)
+{
+    BoundaryState* state = GetState(player);
+    if (!state->routing)
+        return SeamlessShips::CourseState(player, {});
+
+    if (Creature* ship = LocateShip(state))
+        StopCourse(ship, state, false); // asked from the helm: the captain has her
+    else
+        state->routing = false;
 }
 
 bool SeamlessSetCourse(Player* player)
@@ -817,10 +870,16 @@ public:
                 DespawnShip(player);
             else if (DrivenShip(player))
             {
-                StopCourse(ship, state);
+                if (state->routing)
+                    RouteTick(player, ship, state);
+                else
+                    StopCourse(ship, state);
             }
             else
             {
+                if (state->routing)
+                    StopCourse(ship, state); // the captain has left the wheel
+
                 bool walking = player->GetTransGUID() == state->ship && !player->GetVehicle();
                 if (SeamlessAutopilot(player))
                 {
